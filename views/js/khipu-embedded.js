@@ -1,13 +1,21 @@
 /**
  * Khipu embebido (Khipu Web, KWS) en la página de pago del módulo.
- * Portado del cliente de WooCommerce; sin dependencias.
+ * Sin dependencias. Sirve igual para todos
+ * los medios que se abren en Khipu Web (transferencia simplificada, LigoPay,
+ * NAVE): el pago ya viene limitado al medio elegido y acá solo se abre por su id.
  *
  * OK / WARNING / CONTINUE -> retorno normal (validate): la notificación de
  *                            Khipu decide el estado del pedido.
  * ERROR / abandono        -> muestra el motivo y hace POST al controlador embedded (en segundo
  *                            plano), que borra el pago, cancela el pedido y rehace el carro;
  *                            ofrece volver, sin navegar sola para dar tiempo de leer el error.
+ *                            Sin la página de salida de Khipu (skipExitPage): su botón
+ *                            «Finalizar y volver» llegaba al cobro ya borrado y dejaba al
+ *                            comprador en khipu.com en vez de volver a la tienda.
  * KWS no carga en 10 s    -> respaldo: la URL del medio en el sitio de Khipu.
+ *
+ * Khipu Web puede llamar al callback más de una vez (con FORM_TIMEOUT llegó dos
+ * veces): solo se atiende el primer resultado.
  */
 (function () {
     'use strict';
@@ -16,6 +24,7 @@
     if (!root) { return; }
     var d = root.dataset;
     var started = false;
+    var settled = false;
 
     // Recargar o volver con «Atrás» no puede caer en el carro ya consumido: la
     // dirección pasa a la que retoma este pedido (mismo origen, o no se toca).
@@ -111,13 +120,16 @@
             lift();
             var khipu = new Khipu();
             khipu.startOperation(d.paymentId, function (res) {
+                // Un segundo aviso no vuelve a cancelar ni a navegar.
+                if (settled) { return; }
+                settled = true;
                 var r = res && res.result;
                 if (r === 'ERROR') { cancel(res); } else { go(d.returnUrl); }
             }, {
                 mountElement: root,
                 modal: true,
                 modalOptions: { maxWidth: 450, maxHeight: 860 },
-                options: { style: { primaryColor: '#8347AD' }, skipExitPage: false }
+                options: { style: { primaryColor: '#8347AD' }, skipExitPage: true }
             });
         } catch (e) {
             if (window.console) { console.error('Khipu KWS', e); }

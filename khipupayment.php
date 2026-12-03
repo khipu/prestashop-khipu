@@ -25,6 +25,7 @@ if (!defined('_PS_VERSION_')) {
 require_once dirname(__FILE__) . '/classes/KhipuVersion.php';
 require_once dirname(__FILE__) . '/classes/KhipuApi.php';
 require_once dirname(__FILE__) . '/classes/KhipuMethods.php';
+require_once dirname(__FILE__) . '/classes/KhipuCredentials.php';
 require_once dirname(__FILE__) . '/classes/KhipuEmbeddedRules.php';
 require_once dirname(__FILE__) . '/classes/KhipuRefundRules.php';
 require_once dirname(__FILE__) . '/classes/KhipuRefundService.php';
@@ -104,12 +105,13 @@ class KhipuPayment extends PaymentModule
             return false;
         }
 
-        // Por defecto la reversa se refleja en la contabilidad: es lo que hacen
-        // los demás plugins de Khipu (WooCommerce, Magento, VTEX).
+        // Por defecto la reversa se refleja en la contabilidad.
         Configuration::updateValue('KHIPU_REFUND_ORDER_STATE', 'refund');
 
         // Ajustes del checkout. KHIPU_ENABLED_METHODS no se fija: ausente
-        // significa "todos los medios de la cuenta".
+        // significa "todos los medios revisados". KHIPU_REVIEWED_METHODS
+        // tampoco: se llena con los medios de la cuenta la primera vez que se
+        // consultan (ver getReviewedMethodIds()).
         Configuration::updateValue('KHIPU_TITLE', 'Khipu');
         Configuration::updateValue('KHIPU_DESCRIPTION', 'Paga con tu banco');
         Configuration::updateValue('KHIPU_EMBEDDED', '1');
@@ -189,7 +191,9 @@ class KhipuPayment extends PaymentModule
                 && Configuration::deleteByName('KHIPU_DESCRIPTION')
                 && Configuration::deleteByName('KHIPU_EMBEDDED')
                 && Configuration::deleteByName('KHIPU_ENABLED_METHODS')
+                && Configuration::deleteByName('KHIPU_REVIEWED_METHODS')
                 && Configuration::deleteByName('KHIPU_UNKNOWN_REF_LOGGED_AT')
+                && Configuration::deleteByName('KHIPU_EXPIRY_PAUSED_UNTIL')
                 && $this->unregisterHook('paymentOptions')
                 && $this->unregisterHook('paymentReturn')
                 && $this->unregisterHook('displayAdminOrder')
@@ -690,7 +694,10 @@ class KhipuPayment extends PaymentModule
         // La disponibilidad sale solo de la cuenta y de las casillas del panel;
         // la moneda y el país los filtra «Preferencias de pago» de PrestaShop.
         $payment_options = array();
-        foreach ($this->getVisibleMethodIds() as $methodId) {
+        // El monto, en soles, saca a LigoPay sobre su tope y a la transferencia
+        // normal bajo el corte (ver KhipuMethods::LIGOPAY_MAX_PEN).
+        $methodIds = ($cart instanceof Cart) ? $this->getCheckoutMethodIds($cart) : $this->getVisibleMethodIds();
+        foreach ($methodIds as $methodId) {
             $payment_options[] = $this->getPaymentOptionFor($methodId);
         }
 
@@ -845,17 +852,75 @@ class KhipuPayment extends PaymentModule
      */
     public function getVisibleMethodIds()
     {
-        return KhipuMethods::visibleMethodIds($this->getAccountMethods(), Configuration::get('KHIPU_ENABLED_METHODS'));
+        $accountMethods = $this->getAccountMethods();
+
+        return KhipuMethods::visibleMethodIds(
+            $accountMethods,
+            Configuration::get('KHIPU_ENABLED_METHODS'),
+            $this->getReviewedMethodIds($accountMethods)
+        );
     }
 
     /**
-     * Si la cuenta soporta el modo embebido (tiene transferencia simplificada).
+     * Medios que el comercio ya revisó en la configuración. Un medio que la
+     * cuenta gana después no se ofrece hasta que lo marque y guarde ahí.
+     *
+     * Sin lista guardada (tienda que viene de una versión anterior, o
+     * instalación nueva antes de la primera consulta) se guarda la de los
+     * medios que la cuenta tiene ahora: son los que la tienda ya ofrecía
+     * («ausente = todos») y siguen ofreciéndose sin que el comercio haga nada.
+     * Sin lista de la cuenta (Khipu no responde y no hay un resultado bueno
+     * anterior) no se guarda nada: no hay medios que ofrecer igual.
+     *
+     * @param array|null $accountMethods lista de getAccountMethods()
+     *
+     * @return array
+     */
+    public function getReviewedMethodIds($accountMethods)
+    {
+        $reviewed = KhipuMethods::reviewedIds(Configuration::get('KHIPU_REVIEWED_METHODS'));
+        if (null !== $reviewed) {
+            return $reviewed;
+        }
+        $ids = KhipuMethods::accountMethodIds($accountMethods);
+        if ($ids) {
+            Configuration::updateValue('KHIPU_REVIEWED_METHODS', json_encode($ids));
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Medios que se ofrecen para ese carro: los visibles que además sirven para
+     * su monto (en soles, LigoPay hasta su tope y la transferencia normal sobre
+     * el corte; ver KhipuMethods::LIGOPAY_MAX_PEN y REGULAR_MIN_PEN). Lo usan
+     * el hook del checkout y los controladores de pago, para que la URL directa
+     * de un medio oculto tampoco cree el pago.
+     *
+     * @return array
+     */
+    public function getCheckoutMethodIds(Cart $cart)
+    {
+        $isoCode = (string)Currency::getCurrencyInstance((int)$cart->id_currency)->iso_code;
+
+        return KhipuMethods::payableMethodIds(
+            $this->getVisibleMethodIds(),
+            Tools::ps_round((float)$cart->getOrderTotal(), KhipuApi::amountPrecision($isoCode)),
+            $isoCode
+        );
+    }
+
+    /**
+     * Si la cuenta soporta el modo embebido: tiene al menos un medio revisado
+     * que se abre en Khipu Web (transferencia simplificada, LigoPay o NAVE).
      *
      * @return bool
      */
     public function isEmbeddedAvailable()
     {
-        return KhipuMethods::embeddedAvailable($this->getAccountMethods());
+        $accountMethods = $this->getAccountMethods();
+
+        return KhipuMethods::embeddedAvailable($accountMethods, $this->getReviewedMethodIds($accountMethods));
     }
 
     /**
@@ -879,20 +944,71 @@ class KhipuPayment extends PaymentModule
         $waiting_period = KhipuEmbeddedRules::waitingMinutes(Configuration::get('KHIPU_MINUTES_TIMEOUT'));
         $expiration_date = date('Y-m-d H:i:00', strtotime("-$waiting_period minutes"));
 
+        // Khipu falló hace poco (sin respuesta, 429, 5xx): no se insiste en
+        // cada carga del checkout.
+        if (KhipuEmbeddedRules::sweepPaused(Configuration::get('KHIPU_EXPIRY_PAUSED_UNTIL'), time())) {
+            return;
+        }
+
+        // Fuera quedan los pedidos marcados para revisión (su pago figura
+        // pagado en Khipu, o sigue vivo y Khipu no deja borrarlo): acá no se
+        // van a cancelar nunca y ocuparían el lote.
         $result = Db::getInstance()->executeS(
-            'SELECT `id_order` 
-        FROM `' . _DB_PREFIX_ . 'orders` 
-        WHERE `date_add` < \'' . pSQL($expiration_date) . '\' 
-        AND `module` = \'' . pSQL($this->name) . '\' 
-        AND `id_shop` = ' . (int)Context::getContext()->shop->id . ' 
-        AND `current_state` = ' . (int)Configuration::get('PS_OS_KHIPU_OPEN') . ' 
-        ORDER BY `date_add` ASC 
+            'SELECT o.`id_order` 
+        FROM `' . _DB_PREFIX_ . 'orders` o 
+        WHERE o.`date_add` < \'' . pSQL($expiration_date) . '\' 
+        AND o.`module` = \'' . pSQL($this->name) . '\' 
+        AND o.`id_shop` = ' . (int)Context::getContext()->shop->id . ' 
+        AND o.`current_state` = ' . (int)Configuration::get('PS_OS_KHIPU_OPEN') . ' 
+        AND NOT EXISTS (
+            SELECT 1 FROM `' . _DB_PREFIX_ . 'message` m 
+            WHERE m.`id_order` = o.`id_order` AND m.`private` = 1 
+            AND m.`message` LIKE \'' . pSQL(KhipuEmbeddedRules::REVIEW_NOTE_PREFIX) . '%\'
+        ) 
+        ORDER BY o.`date_add` ASC 
         LIMIT ' . (int)self::EXPIRED_BATCH
         );
 
         if ($result) {
+            $unknownInARow = 0;
+            $sawUnknown = false;
+
             foreach ($result as $order_data) {
-                $this->cancelOpenOrder(new Order((int)$order_data['id_order']));
+                $order = new Order((int)$order_data['id_order']);
+                $outcome = $this->cancelOpenOrderOutcome($order);
+
+                // El pago sigue vivo y Khipu no deja borrarlo: el pedido no se
+                // cancela, pero tampoco se reintenta en cada pasada para
+                // siempre. Queda marcado una vez y sale del vencimiento.
+                if (KhipuEmbeddedRules::KEEP === $outcome) {
+                    $this->markLivePaymentForReview($order);
+                }
+
+                // Khipu no dijo nada que sirva de este pedido: se salta y se
+                // sigue con el resto, para que uno solo no frene a los que
+                // vienen detrás. Varios seguidos son un problema general
+                // (Khipu caído, API key inválida): ahí se deja el lote.
+                if (KhipuEmbeddedRules::KEEP_UNKNOWN === $outcome) {
+                    $sawUnknown = true;
+
+                    if (KhipuEmbeddedRules::sweepStops(++$unknownInARow)) {
+                        break;
+                    }
+
+                    continue;
+                }
+
+                $unknownInARow = 0;
+            }
+
+            // Con cualquier pedido sin resolver, la próxima pasada espera: ni
+            // el pedido saltado ni un Khipu caído se reintentan en cada carga
+            // del checkout.
+            if ($sawUnknown) {
+                Configuration::updateValue(
+                    'KHIPU_EXPIRY_PAUSED_UNTIL',
+                    time() + KhipuEmbeddedRules::SWEEP_PAUSE_SECONDS
+                );
             }
         }
     }
@@ -907,13 +1023,126 @@ class KhipuPayment extends PaymentModule
             return;
         }
 
-        $message = new Message();
-        $message->message = KhipuEmbeddedRules::paymentIdNote($paymentId);
-        $message->id_order = (int)$order->id;
-        $message->id_cart = (int)$order->id_cart;
-        $message->id_customer = (int)$order->id_customer;
-        $message->private = 1;
-        $message->add();
+        $this->addPrivateNote($order, KhipuEmbeddedRules::paymentIdNote($paymentId));
+    }
+
+    /**
+     * Nota privada del pedido (solo la ve el comercio). La usa también la
+     * notificación (KhipuPostBack).
+     *
+     * @param string $text
+     */
+    public function addPrivateNote(Order $order, $text)
+    {
+        // Una nota que no se pudo guardar no puede tumbar el checkout ni una
+        // cancelación a medio hacer: se deja en el log y se sigue.
+        try {
+            $message = new Message();
+            $message->message = $text;
+            $message->id_order = (int)$order->id;
+            $message->id_cart = (int)$order->id_cart;
+            $message->id_customer = (int)$order->id_customer;
+            $message->private = 1;
+            $message->add();
+        } catch (Exception $e) {
+            PrestaShopLogger::addLog(
+                'Khipu: no se pudo guardar la nota del pedido ' . $order->reference . ': ' . $text,
+                2, null, 'Order', (int)$order->id, true
+            );
+        }
+    }
+
+    /**
+     * Marca para revisión el pedido vencido cuyo pago sigue vivo en Khipu y
+     * no se pudo borrar. Solo la usa el vencimiento: una cancelación del
+     * comprador con el pago en verificación no saca el pedido del lote.
+     */
+    private function markLivePaymentForReview(Order $order)
+    {
+        $paymentId = $this->rememberedPaymentId($order);
+
+        if (null === $paymentId) {
+            return;
+        }
+
+        $this->markForReview(
+            $order,
+            KhipuEmbeddedRules::livePaymentNote($paymentId),
+            'Khipu: el pedido ' . $order->reference . ' venció, pero su pago sigue vigente en Khipu y no se pudo'
+                . ' borrar. No se cancela y el vencimiento automático ya no lo revisa; hay que revisarlo a mano.'
+        );
+    }
+
+    /**
+     * Deja el pedido marcado para revisión (una sola vez), con una nota que
+     * empieza con REVIEW_NOTE_PREFIX. Con la marca, cancelExpiredOrders() ya
+     * no lo toma.
+     *
+     * @param string $note nota privada del pedido
+     * @param string $log  línea para el log de PrestaShop
+     */
+    private function markForReview(Order $order, $note, $log)
+    {
+        $already = Db::getInstance()->getValue(
+            'SELECT 1 FROM `' . _DB_PREFIX_ . 'message` 
+            WHERE `id_order` = ' . (int)$order->id . ' AND `private` = 1 
+            AND `message` LIKE \'' . pSQL(KhipuEmbeddedRules::REVIEW_NOTE_PREFIX) . '%\'',
+            false
+        );
+
+        if ($already) {
+            return;
+        }
+
+        $this->addPrivateNote($order, $note);
+        PrestaShopLogger::addLog($log, 3, null, 'Order', (int)$order->id, true);
+    }
+
+    /**
+     * Cancela un pedido en espera cuyo pago ya no se puede pagar con esta
+     * cuenta: Khipu dijo que está borrado o que la cuenta configurada no lo
+     * ve. No se intenta borrar nada. Quien llama consultó el pago
+     * guardado en el pedido, no uno que venga del navegador.
+     *
+     * @param string $paymentId id guardado en el pedido
+     * @param string $lookup    KhipuEmbeddedRules::LOOKUP_GONE o LOOKUP_FOREIGN
+     * @param int    $status    código HTTP de la consulta
+     *
+     * @return bool true si el pedido quedó cancelado por esta llamada
+     */
+    public function cancelOrderOfUnseenPayment(Order $order, $paymentId, $lookup, $status)
+    {
+        if (KhipuEmbeddedRules::LOOKUP_GONE !== $lookup && KhipuEmbeddedRules::LOOKUP_FOREIGN !== $lookup) {
+            return false;
+        }
+
+        if (!$this->cancelOpenOrder($order, false)) {
+            return false;
+        }
+
+        if (KhipuEmbeddedRules::LOOKUP_FOREIGN === $lookup) {
+            $this->addPrivateNote($order, KhipuEmbeddedRules::unseenPaymentNote($paymentId, $status));
+            $this->logUnseenPayment($order, $paymentId, $status);
+        }
+
+        return true;
+    }
+
+    /**
+     * Línea en el log cuando se cancela un pedido cuyo pago la cuenta
+     * configurada no ve (no existe o es de otra cuenta). Solo el id del pago,
+     * la referencia del pedido y el código HTTP: nada del comprador. Se llama
+     * junto con la nota, una vez por pedido (solo quien lo cancela llega acá).
+     *
+     * @param string $paymentId
+     * @param int    $status código HTTP de la consulta del pago
+     */
+    private function logUnseenPayment(Order $order, $paymentId, $status)
+    {
+        PrestaShopLogger::addLog(
+            KhipuEmbeddedRules::unseenPaymentLog($paymentId, $order->reference, $status),
+            2, null, 'Order', (int)$order->id, true
+        );
     }
 
     /**
@@ -945,17 +1174,39 @@ class KhipuPayment extends PaymentModule
      * @param bool  $deletePayment false si quien llama ya borró el pago
      *
      * @return bool true si el pedido quedó cancelado por esta llamada; false si
-     *              ya no estaba en espera o Khipu no aceptó borrar el pago (en
-     *              ese caso sigue en espera: la notificación o el vencimiento
-     *              deciden)
+     *              ya no estaba en espera o el pago sigue vivo o no se pudo
+     *              saber (en ese caso sigue en espera: la notificación o el
+     *              vencimiento deciden)
      */
     public function cancelOpenOrder(Order $order, $deletePayment = true)
+    {
+        return KhipuEmbeddedRules::ORDER_CANCELED === $this->cancelOpenOrderOutcome($order, $deletePayment);
+    }
+
+    /**
+     * Lo mismo que cancelOpenOrder(), diciendo por qué no se canceló.
+     *
+     * Si Khipu no acepta borrar el pago, el código del DELETE no alcanza para
+     * decidir (un 400 es tanto «ya está pagado» como «no es de esta cuenta»):
+     * se consulta el pago y decide KhipuEmbeddedRules::cancelVerdict().
+     *
+     * @param Order $order
+     * @param bool  $deletePayment false si quien llama ya resolvió el pago
+     *
+     * @return string KhipuEmbeddedRules::ORDER_CANCELED se canceló acá
+     *                KhipuEmbeddedRules::ORDER_NOT_OPEN ya no estaba en espera (o no se obtuvo el candado)
+     *                KhipuEmbeddedRules::KEEP           el pago sigue vivo en Khipu
+     *                KhipuEmbeddedRules::KEEP_VERIFYING Khipu lo está verificando: no se toca; el vencimiento lo vuelve a mirar
+     *                KhipuEmbeddedRules::KEEP_PAID      el pago figura pagado: queda marcado para revisión
+     *                KhipuEmbeddedRules::KEEP_UNKNOWN   Khipu no respondió algo que sirva: no se tocó nada
+     */
+    public function cancelOpenOrderOutcome(Order $order, $deletePayment = true)
     {
         $db = Db::getInstance();
         $lock = KhipuEmbeddedRules::orderLockName(_DB_NAME_, _DB_PREFIX_, (int)$order->id);
 
         if (1 !== (int)$db->getValue('SELECT GET_LOCK(\'' . pSQL($lock) . '\', 5)', false)) {
-            return false;
+            return KhipuEmbeddedRules::ORDER_NOT_OPEN;
         }
 
         try {
@@ -966,23 +1217,66 @@ class KhipuPayment extends PaymentModule
             );
 
             if ($state !== $open) {
-                return false;
+                return KhipuEmbeddedRules::ORDER_NOT_OPEN;
             }
 
             $paymentId = $deletePayment ? $this->rememberedPaymentId($order) : null;
 
             if (null !== $paymentId) {
                 $api = new KhipuApi(Configuration::get('KHIPU_API_KEY'));
-                $status = $api->deletePayment($paymentId);
 
-                if (!KhipuEmbeddedRules::deleteSucceeded($status)) {
-                    PrestaShopLogger::addLog(
-                        'Khipu: no se pudo borrar el pago del pedido ' . $order->reference
-                            . ' (HTTP ' . (int)$status . '). El pedido sigue en espera de pago.',
-                        2, null, 'Order', (int)$order->id, true
+                // Primero se consulta el pago: uno pagado o en verificación no
+                // se borra ni se cancela su pedido (el comprador puede estar a
+                // mitad de pago), uno borrado o que la cuenta no ve no necesita
+                // DELETE, y sin respuesta útil no se toca nada. Antes se
+                // borraba primero y se consultaba solo si el DELETE fallaba.
+                $found = $api->lookupPayment($paymentId);
+                $status = (int)$found['status'];
+                $first = KhipuEmbeddedRules::beforeDelete($order->reference, $found['status'], $found['data']);
+
+                if (KhipuEmbeddedRules::DELETE_NOW === $first) {
+                    $status = $api->deletePayment($paymentId);
+
+                    // Un 4xx del DELETE no dice si el pago se pagó o se borró
+                    // entre medio, o si no es de esta cuenta: afterDelete()
+                    // vuelve a consultarlo, y sin respuesta útil no toca nada.
+                    $decision = KhipuEmbeddedRules::afterDelete(
+                        $order->reference,
+                        $status,
+                        function () use ($api, $paymentId) {
+                            return $api->lookupPayment($paymentId);
+                        }
                     );
+                } else {
+                    $decision = array('verdict' => $first, 'lookup_status' => $status);
+                }
+                $verdict = $decision['verdict'];
 
-                    return false;
+                if (KhipuEmbeddedRules::CANCEL_UNSEEN === $verdict) {
+                    $this->addPrivateNote(
+                        $order,
+                        KhipuEmbeddedRules::unseenPaymentNote($paymentId, $decision['lookup_status'])
+                    );
+                    $this->logUnseenPayment($order, $paymentId, $decision['lookup_status']);
+                } elseif (KhipuEmbeddedRules::CANCEL !== $verdict) {
+                    if (KhipuEmbeddedRules::KEEP_PAID === $verdict) {
+                        $this->markForReview(
+                            $order,
+                            KhipuEmbeddedRules::paidUnconfirmedNote($paymentId),
+                            'Khipu: el pago del pedido ' . $order->reference . ' figura pagado en Khipu y el pedido'
+                                . ' sigue en espera de pago. No se cancela; hay que revisarlo a mano.'
+                        );
+                    } elseif (KhipuEmbeddedRules::KEEP_VERIFYING !== $verdict) {
+                        // En verificación es parte del pago: sin aviso, o el
+                        // vencimiento lo repetiría en cada pasada.
+                        PrestaShopLogger::addLog(
+                            'Khipu: no se pudo borrar el pago del pedido ' . $order->reference
+                                . ' (HTTP ' . (int)$status . '). El pedido sigue en espera de pago.',
+                            2, null, 'Order', (int)$order->id, true
+                        );
+                    }
+
+                    return $verdict;
                 }
             }
 
@@ -995,7 +1289,7 @@ class KhipuPayment extends PaymentModule
             // y el comprador volvía a un carro vacío.
             $order->current_state = $canceledState;
 
-            return true;
+            return KhipuEmbeddedRules::ORDER_CANCELED;
         } finally {
             $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lock) . '\')', false);
         }
@@ -1010,20 +1304,26 @@ class KhipuPayment extends PaymentModule
             // trim(false) es '', así que guardar un panel borraría el otro.
             // Se compara con lo guardado ANTES de actualizar: la selección de
             // medios que viene en este POST es de la cuenta anterior si cambió.
-            $credentialsChanged = KhipuMethods::credentialsChanged(
+            // La API Key y la llave secreta llegan enmascaradas si el comercio
+            // no las tocó: valen las guardadas y eso no es un cambio de cuenta
+            // (ver KhipuCredentials).
+            $credentials = KhipuCredentials::resolveSubmitted(
+                Tools::getIsset('apiKey') ? Tools::getValue('apiKey') : null,
+                Tools::getIsset('secretCode') ? Tools::getValue('secretCode') : null,
+                Tools::getIsset('merchantID') ? Tools::getValue('merchantID') : null,
                 Configuration::get('KHIPU_API_KEY'),
-                Configuration::get('KHIPU_MERCHANTID'),
-                Tools::getIsset('apiKey') ? trim((string) Tools::getValue('apiKey')) : null,
-                Tools::getIsset('merchantID') ? trim((string) Tools::getValue('merchantID')) : null
+                Configuration::get('KHIPU_SECRETCODE'),
+                Configuration::get('KHIPU_MERCHANTID')
             );
-            if (Tools::getIsset('merchantID')) {
-                Configuration::updateValue('KHIPU_MERCHANTID', trim(Tools::getValue('merchantID')));
+            $credentialsChanged = $credentials['changed'];
+            if (null !== $credentials['merchantID']) {
+                Configuration::updateValue('KHIPU_MERCHANTID', $credentials['merchantID']);
             }
-            if (Tools::getIsset('apiKey')) {
-                Configuration::updateValue('KHIPU_API_KEY', trim(Tools::getValue('apiKey')));
+            if (null !== $credentials['apiKey']) {
+                Configuration::updateValue('KHIPU_API_KEY', $credentials['apiKey']);
             }
-            if (Tools::getIsset('secretCode')) {
-                Configuration::updateValue('KHIPU_SECRETCODE', trim(Tools::getValue('secretCode')));
+            if (null !== $credentials['secretCode']) {
+                Configuration::updateValue('KHIPU_SECRETCODE', $credentials['secretCode']);
             }
             if ((int) Tools::getValue('minutesTimeout') > 0) {
                 Configuration::updateValue('KHIPU_MINUTES_TIMEOUT', (int) Tools::getValue('minutesTimeout'));
@@ -1044,6 +1344,8 @@ class KhipuPayment extends PaymentModule
             }
             // Una casilla desmarcada no viaja en el POST: embedded_present dice
             // que el formulario sí la mostró, y entonces su ausencia es un "no".
+            // Con el interruptor bloqueado (la cuenta no tiene ningún medio que
+            // se abra en Khipu Web) no viene, y el ajuste guardado no se pisa.
             if (Tools::getIsset('embedded_present')) {
                 Configuration::updateValue('KHIPU_EMBEDDED', Tools::getIsset('embedded') ? '1' : '0');
             }
@@ -1065,16 +1367,34 @@ class KhipuPayment extends PaymentModule
             // Sin lista de la cuenta (Khipu no respondió) no se guarda nada:
             // normalizarla contra una lista vacía borraría la selección.
             //
-            // Con otra cuenta la selección enviada no vale: se descarta la
-            // guardada (ausente = todos los medios de la cuenta nueva).
+            // Con otra cuenta la selección enviada no vale: se descartan la
+            // guardada y los revisados. La página que se abre al guardar muestra
+            // los medios de la cuenta nueva, que pasan a revisados y habilitados
+            // (ver getReviewedMethodIds()).
             if ($credentialsChanged) {
                 Configuration::deleteByName('KHIPU_ENABLED_METHODS');
+                Configuration::deleteByName('KHIPU_REVIEWED_METHODS');
             }
-            $accountIds = KhipuMethods::accountMethodIds($this->getAccountMethods());
+            $accountMethods = $this->getAccountMethods();
+            $accountIds = KhipuMethods::accountMethodIds($accountMethods);
             if (!$credentialsChanged && Tools::getIsset('enabledMethods_present') && count($accountIds) > 0) {
+                // Solo cuenta como revisado lo que el formulario mostró
+                // (shownMethods): un medio que llegó a la cuenta después de
+                // abrir la página sigue como nuevo.
+                $reviewed = $this->getReviewedMethodIds($accountMethods);
                 Configuration::updateValue(
                     'KHIPU_ENABLED_METHODS',
-                    json_encode(KhipuMethods::normalizeSelection(Tools::getValue('enabledMethods'), $accountIds))
+                    json_encode(KhipuMethods::selectionToSave(
+                        Tools::getValue('enabledMethods'),
+                        Tools::getValue('shownMethods'),
+                        $accountIds,
+                        Configuration::get('KHIPU_ENABLED_METHODS'),
+                        $reviewed
+                    ))
+                );
+                Configuration::updateValue(
+                    'KHIPU_REVIEWED_METHODS',
+                    json_encode(KhipuMethods::mergeReviewed($reviewed, Tools::getValue('shownMethods'), $accountIds))
                 );
             }
         }
@@ -1095,26 +1415,33 @@ class KhipuPayment extends PaymentModule
 
         $accountMethods = $this->getAccountMethods();
         $savedMethods = Configuration::get('KHIPU_ENABLED_METHODS');
+        $reviewedMethods = $this->getReviewedMethodIds($accountMethods);
         $accountMethodsList = array();
         foreach (KhipuMethods::accountMethodIds($accountMethods) as $methodId) {
+            $isNew = KhipuMethods::isNew($methodId, $reviewedMethods);
             $accountMethodsList[] = array(
                 'id' => $methodId,
                 'label' => KhipuMethods::label($methodId),
-                'checked' => KhipuMethods::isSelected($methodId, $savedMethods),
+                // Un medio nuevo nunca viene marcado: se habilita a mano.
+                'checked' => !$isNew && KhipuMethods::isSelected($methodId, $savedMethods),
+                'is_new' => $isNew,
             );
         }
 
         $params = array(
             'post_url' => $_SERVER['REQUEST_URI'],
             'data_merchantid' => $this->merchantID,
-            'data_apiKey' => $this->apiKey,
-            'data_secretcode' => $this->secretCode,
+            // La API Key y la llave secreta nunca viajan a la página: el campo
+            // muestra la máscara (o vacío si no hay una guardada).
+            'data_apikey_display' => KhipuCredentials::display($this->apiKey),
+            'data_secretcode_display' => KhipuCredentials::display($this->secretCode),
+            'data_apikey_set' => '' !== trim((string) $this->apiKey),
             'data_minutesTimeout' => $this->minutesTimeout,
             'data_refundOrderState' => Configuration::get('KHIPU_REFUND_ORDER_STATE'),
             'data_title' => $this->getTitle(),
             'data_description' => $this->getDescription(),
             'data_embedded' => $this->isEmbeddedEnabled(),
-            'embedded_available' => KhipuMethods::embeddedAvailable($accountMethods),
+            'embedded_available' => KhipuMethods::embeddedAvailable($accountMethods, $reviewedMethods),
             'account_methods' => $accountMethodsList,
             // Hay credenciales pero no hay lista (ni buena anterior): la
             // plantilla avisa en vez de mostrar una lista vacía sin explicar.

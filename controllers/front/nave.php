@@ -22,11 +22,6 @@ require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuCheckoutController.php
  */
 class KhipuPaymentNaveModuleFrontController extends KhipuCheckoutController
 {
-    protected function getPaymentUrlKey()
-    {
-        return 'nave_url';
-    }
-
     protected function getMethodId()
     {
         return 'NAVE';

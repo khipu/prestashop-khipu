@@ -22,11 +22,6 @@ require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuCheckoutController.php
  */
 class KhipuPaymentLigopayModuleFrontController extends KhipuCheckoutController
 {
-    protected function getPaymentUrlKey()
-    {
-        return 'ligopay_url';
-    }
-
     protected function getMethodId()
     {
         return 'LIGOPAY';

@@ -6,7 +6,7 @@ Khipu, qué persiste y cómo se desarrolla y empaqueta.
 Para instalar y operar el módulo, ver [manual-comercio.md](manual-comercio.md).
 
 - **Módulo:** `khipupayment`
-- **Versión:** 4.5.0 (fuente única: `classes/KhipuVersion.php`)
+- **Versión:** 4.5.2 (fuente única: `classes/KhipuVersion.php`)
 - **API de Khipu:** v3 (`https://payment-api.khipu.com/v3`)
 - **Compatibilidad:** PrestaShop 1.7 – 8.x, PHP 7.x/8.x, extensión cURL obligatoria
 
@@ -20,7 +20,7 @@ hooks y aporta controladores propios. Este módulo usa cuatro piezas de la plata
 | Pieza de PrestaShop | Qué hace aquí |
 |---|---|
 | **Hooks** | `paymentOptions` (ofrecer medios de pago), `paymentReturn` (página de confirmación), `displayAdminOrderMainBottom` + `displayAdminOrder` (panel de reversa) |
-| **Front controllers** | `controllers/front/{simplified,manual,ligopay,nave,embedded,validate}.php`, accesibles vía `getModuleLink()` |
+| **Front controllers** | `controllers/front/{simplified,manual,ligopay,nave,resume,embedded,validate}.php`, accesibles vía `getModuleLink()` |
 | **Admin controller** | `controllers/admin/AdminKhipuRefundController.php`, ejecuta la reversa |
 | **`Configuration`** | Almacén clave-valor donde viven credenciales, ajustes (título, descripción, modo, medios) y las cachés |
 
@@ -42,6 +42,7 @@ classes/
   KhipuHttp.php                       Transporte cURL compartido (aquí viven los timeouts)
   KhipuApi.php                        Cliente de los endpoints de pago (checkout)
   KhipuMethods.php                    Lógica pura de medios: etiquetas, título compuesto, selección, embebido
+  KhipuCredentials.php                Lógica pura de las credenciales enmascaradas del panel
   KhipuEmbeddedRules.php              Lógica pura del embebido: payment_id, URL https, cuándo se puede cancelar
   KhipuCheckoutController.php         Tronco común de los controladores de checkout
   KhipuRefund.php                     ObjectModel de la tabla khipu_refund + consultas
@@ -49,7 +50,7 @@ classes/
   KhipuRefundService.php              Cliente HTTP de los endpoints de reversa
 
 controllers/front/
-  simplified.php                      Medio SIMPLIFIED_TRANSFER (`simplified_transfer_url`); decide si va embebido
+  simplified.php                      Medio SIMPLIFIED_TRANSFER (`simplified_transfer_url`)
   manual.php                          Medio REGULAR_TRANSFER (`transfer_url`)
   ligopay.php                         Medio LIGOPAY (`ligopay_url`)
   nave.php                            Medio NAVE, QR bancario de Argentina (`nave_url`)
@@ -72,6 +73,7 @@ views/templates/
 upgrade/upgrade-4.4.0.php             Migración para tiendas ya instaladas
 upgrade/upgrade-4.4.1.php             Sin cambios de esquema (existe porque se exige uno por versión)
 upgrade/upgrade-4.5.0.php             Sin cambios de esquema ni de hooks; los ajustes nuevos no se migran
+upgrade/upgrade-4.5.2.php             Sin cambios de esquema, hooks ni ajustes
 views/js/khipu-embedded.js            Cliente de Khipu Web (KWS) del pago embebido
 views/img/                            khipu-transferencia-normal.png, khipu-transferencia-simplificada.png
 tests/                                PHPUnit sobre la lógica pura (no se empaqueta)
@@ -120,7 +122,35 @@ Checkout                         Módulo                            Khipu
      casilla. Para el checkout, `getVisibleMethodIds()` se queda además solo con los que
      tienen controlador (`REGULAR_TRANSFER`, `SIMPLIFIED_TRANSFER`, `LIGOPAY`, `NAVE`): un medio sin
      controlador puede estar marcado y no genera ninguna fila ni rompe nada;
+   - los medios revisados (`KHIPU_REVIEWED_METHODS`, ver abajo y §4);
    - las casillas del panel (`KHIPU_ENABLED_METHODS`, ver §4).
+
+   **Medios revisados.** Un medio que la cuenta gana sin que el comercio lo haya visto en la
+   configuración no se ofrece (ni en el hook ni por la URL directa: la guarda de
+   `KhipuCheckoutController` usa la misma `getVisibleMethodIds()`) hasta que lo marque y
+   guarde. `KHIPU_REVIEWED_METHODS` guarda los ids que el comercio tuvo a la vista al
+   guardar el panel; nunca se achica. Reglas (`KhipuMethods::reviewedIds()`, `isNew()`,
+   `mergeReviewed()`, `selectionToSave()`, y `KhipuPayment::getReviewedMethodIds()`):
+   - **Sin lista** (tienda que viene de 4.5.0 o antes, instalación nueva, cambio de
+     credenciales, o JSON corrupto): la primera vez que `getAccountMethods()` devuelve una
+     lista (respuesta buena o `last_good`) se guardan como revisados todos los medios que la
+     cuenta tiene en ese momento. Son los que la tienda ya ofrecía con «ausente = todos», así
+     que nada cambia al actualizar. Sin lista de la cuenta no se escribe nada. No hace falta
+     script: `upgrade-4.5.2.php` sigue vacío.
+   - **Medio nuevo** (en la cuenta y no revisado): oculto en el checkout; en el panel,
+     desmarcado con la etiqueta «Nuevo». `KHIPU_ENABLED_METHODS` ausente pasa a significar
+     «todos los revisados».
+   - **Guardar el panel**: revisados += lo que el formulario mostró (`shownMethods[]`,
+     limitado a la cuenta); habilitados = lo marcado entre lo mostrado + lo que ya estaba
+     habilitado y no se mostró. Un medio que llegó después de abrir la página sigue nuevo
+     aunque el POST lo traiga marcado. Un POST sin `shownMethods` (página abierta antes de
+     actualizar) no cambia nada.
+   - **Desaparece y vuelve**: queda como el comercio lo dejó (revisados no se achica y la
+     selección conserva lo habilitado que no se mostró).
+   - **Khipu no responde**: con `last_good` se usa esa lista (un medio nuevo en ella sigue
+     oculto); sin lista no hay medios que ofrecer y no se guarda nada.
+   - El interruptor Embebido (`embeddedAvailable($methods, $reviewed)`) también cuenta solo
+     los medios revisados: un medio de Khipu Web nuevo no lo desbloquea hasta revisarlo.
 4. Por cada id visible, `getPaymentOptionFor()` arma una fila `PaymentOption`:
 
    | Medio | Controlador | Clave de la URL | Imagen |
@@ -153,9 +183,45 @@ Sin credenciales configuradas no se llama a Khipu. Cuando sí se llama, el techo
 ### 2.2 Creación del pago — `KhipuCheckoutController`
 
 El flujo vive entero en `classes/KhipuCheckoutController.php`. Los controladores
-`simplified.php`, `manual.php`, `ligopay.php` y `nave.php` solo declaran su medio (`getMethodId()`) y
-qué clave de la respuesta de Khipu lleva la URL de pago (`getPaymentUrlKey()`); además,
-`simplified.php` decide si va embebido (`usesEmbedded()`).
+`simplified.php`, `manual.php`, `ligopay.php` y `nave.php` solo declaran su medio (`getMethodId()`).
+De él salen la clave de la respuesta de Khipu con la URL de pago (`KhipuMethods::urlKey()`),
+el `mandatory_payment_method` del pago y si va embebido (`usesEmbedded()`, §2.5).
+
+El cuerpo de `POST /v3/payments` lleva `mandatory_payment_method` con el id del medio de la
+fila (`KhipuMethods::mandatoryPaymentMethod()`), en Embebido y en Redirección: Khipu ofrece
+solo ese medio (directo a los bancos o al QR). Va un solo medio; no se usa `bank_id`.
+La excepción es `REGULAR_TRANSFER`, que no lo manda (lista `$withoutMandatory` de
+`KhipuMethods`): con el parámetro, un cobro de 500 PEN o menos quedaba sin medios en la
+cuenta de Perú. Su fila redirige igual a `transfer_url`.
+
+**Rangos por monto en soles (LigoPay y transferencia normal).** `KhipuPayment::getCheckoutMethodIds($cart)`
+quita de los medios visibles los que no sirven para el monto del carro
+(`KhipuMethods::payableMethodIds()` → `acceptsAmount()`). Solo en `PEN`:
+
+- `LIGOPAY` hasta `KhipuMethods::LIGOPAY_MAX_PEN` (500), inclusive
+  (`LIGOPAY_MAX_PEN_INCLUSIVE = true`). Confirmado por Khipu: 500 PEN es un límite fijo que
+  Ligo aplica a todos sus QR y no es modificable.
+- `REGULAR_TRANSFER` solo sobre `KhipuMethods::REGULAR_MIN_PEN` (500), exclusivo
+  (`REGULAR_MIN_PEN_INCLUSIVE = false`). Khipu segrega por monto antes de la página de pago
+  (el servicio «bill», que no vemos): bajo el corte deja solo LigoPay, y como queda un
+  único medio, la página abre LigoPay aunque el pedido sea de transferencia normal (visto en
+  vivo en las tres tiendas con una cuenta LIGOPAY + REGULAR_TRANSFER). Por decisión, la
+  regla no depende de que la cuenta tenga LigoPay: con simplificada + normal y 300 PEN
+  se ofrece solo la simplificada.
+
+**El borde está confirmado por Khipu**: 500,00 exactos van a LigoPay; la transferencia
+normal va solo sobre 500. Las dos constantes están juntas en
+`KhipuMethods`, una línea por medio con su valor y si el borde es inclusivo; cambiarlo es
+tocar esas dos líneas. `testLasDosConstantesNoDejanHuecoNiSolapeEnElBorde` exige que entre
+las dos cubran cada monto con exactamente uno de los dos medios. CLP, ARS y los demás medios
+no tienen rango.
+
+Lo usan el hook (la fila no se dibuja) y el controlador, antes de crear el pedido: un medio
+que la cuenta tiene y el comercio dejó marcado, pero que no sirve para el monto, muestra la
+página de error de Khipu con `KhipuMethods::amountOutOfRangeMessage()` («LigoPay solo acepta
+pagos de hasta S/ 500,00…», «La transferencia normal solo está disponible para compras de más
+de S/ 500,00…») y un enlace de vuelta al checkout. Un medio no visible sigue volviendo al
+checkout sin mensaje.
 
 Secuencia:
 
@@ -212,7 +278,11 @@ así que un cliente con un pedido propio podía traerse pedidos ajenos. Por lo m
 `return=cancel` comprueba el dueño de **cada** pedido de la colección.
 
 - `return=cancel`: los pedidos de esa referencia que sigan en *Esperando pago Khipu* pasan
-  a `PS_OS_CANCELED` y se redirige al checkout. El carro se rehace con `restoreCartOf()`
+  a `PS_OS_CANCELED` y se redirige al checkout. Si el pedido resulta pagado —la
+  notificación llegó mientras el comprador volvía, o Khipu ya da el pago por pagado
+  (`keep_paid`)— no se cancela nada y se redirige a `order-confirmation`, igual que con
+  `return=ok`. Si el pedido sigue en espera (pago vivo, o no se pudo saber), se redirige al
+  inicio. Decide la función pura `KhipuEmbeddedRules::cancelReturnTarget()`. El carro se rehace con `restoreCartOf()`
   (también para invitados) si el pedido quedó cancelado —ahora o antes, por
   `cancelExpiredOrders()` si el comprador se demoró en Khipu— y la sesión no tiene ya un
   carro con productos (un segundo clic, o uno nuevo, no se pisa). Un pedido ya pagado no
@@ -261,6 +331,34 @@ Este controlador **no** marca el pedido como pagado: eso lo hace solo el webhook
 5. Valida que `receiver_id` sea igual a `KHIPU_MERCHANTID` **y** que el monto coincida con
    `total_paid_tax_incl` redondeado con `KhipuApi::amountPrecision()` (precisión **0 para
    CLP**, 2 para el resto; la misma que usa el checkout).
+5b. Confirma el pago con Khipu. Si el `payment_id` es el guardado en el pedido
+   (`rememberedPaymentId()`, la última nota «Khipu payment_id: …»), o el pedido no tiene
+   ninguno guardado (pedidos anteriores), `GET /payments/{id}` y `notificationVerdict()`:
+   `done` con la referencia del pedido sigue; `pending`, `200` sin hacer nada; sin respuesta
+   o estado desconocido, `500`; otra referencia, `400`. Si es **otro** `payment_id`,
+   `lookupPayment()` y `otherPaymentVerdict()`: solo con 2xx (el pago es de esta cuenta),
+   `done`, la referencia del pedido y monto y moneda iguales a los del pedido sigue, y al
+   registrarlo deja la nota privada «Khipu: el pedido se pagó con un cobro anterior de Khipu
+   (…), no con el último guardado (…)» (o, si el pedido ya estaba pagado, una que pide
+   revisar si se cobró dos veces), una sola vez. Después `deleteStoredPayment()` borra el
+   último cobro guardado con la regla de siempre (`storedPaymentAfterOther()`: GET antes;
+   solo `pending` con la referencia del pedido se borra; `deleted` o 400 no hace nada;
+   `done`, `verifying` o sin respuesta no se toca) y, si no se borra, deja la nota «Khipu: el
+   pedido se pagó con otro cobro y el último cobro guardado (…) no se borró: …» y un aviso en
+   el log. Con un código que no sea 2xx ni 400 (sin respuesta, 3xx, 401, 403, 404, 429,
+   5xx), `500` para que Khipu reintente, sin tocar el pedido: no dice nada del cobro. Un 400
+   o un 2xx que no calza, `400` sin tocar el pedido y un aviso
+   en el log («Khipu: se rechazó una notificación del pago …»).
+5c. Con el pago ya confirmado, si el pedido está en `PS_OS_CANCELED` y no tiene una fila de
+   pago con ese `payment_id`, `keepCanceledOrder()` no lo cambia: ni estado, ni factura,
+   ni stock, ni correo. Deja la nota privada `canceledOrderPaidNote()` («Khipu informó que
+   el cobro … se pagó (… PEN), pero este pedido ya estaba cancelado…») si no existe ya
+   idéntica, un aviso de severidad 3 en el log (solo cobro y
+   referencia del pedido) y responde `200 Order already canceled, payment noted`. Si la
+   nota no quedó guardada, `500`. Antes el pedido pasaba a `PS_OS_PAYMENT`: PrestaShop lo
+   facturaba, mandaba el correo y, por venir de cancelado, volvía a descontar el stock
+   (`OrderHistory::changeIdOrderState()`). Un pedido pagado y cancelado después por el
+   comercio, con el pago ya registrado, sigue el camino de siempre (no cambia de estado).
 6. Si el pedido **nunca estuvo pagado** (ni historial con un estado `paid` ni estado actual
    `paid`, leído de la base; el estado actual cuenta porque `setCurrentState()` lo cambia
    antes de escribir el historial, y si eso último falla el reintento quedaba trabado),
@@ -300,11 +398,21 @@ escribe si falta.
 
 ### 2.5 Pago embebido (Khipu Web)
 
-Solo lo tiene `SIMPLIFIED_TRANSFER`. `simplified.php::usesEmbedded()` devuelve
-`isEmbeddedActive()`: el comercio lo quiere (`KHIPU_EMBEDDED` = `1`, el valor por defecto)
-**y** la cuenta lo permite (`SIMPLIFIED_TRANSFER` en `paymentMethods`,
-`KhipuMethods::embeddedAvailable()`). Con el modo en Embebido y la simplificada sin marcar
-no pasa nada: la fila no existe.
+Lo tienen los medios que se abren en Khipu Web: `SIMPLIFIED_TRANSFER`, `LIGOPAY` y `NAVE`
+(`KhipuMethods::opensInKhipuWeb()`). `REGULAR_TRANSFER` no está en Khipu Web embebido
+(confirmado por Khipu) y siempre redirige a `transfer_url`. `KhipuCheckoutController::usesEmbedded()`
+es uno solo para todos los controladores: el comercio lo quiere (`KHIPU_EMBEDDED` = `1`, el
+valor por defecto) **y** el medio de la fila se abre en Khipu Web. El interruptor del panel
+se habilita si la cuenta tiene al menos uno de esos medios
+(`KhipuMethods::embeddedAvailable()`). «Embebido» es el **modal** de kws.js (`modal: true`),
+no el embebido en página.
+
+Como el pago se crea con `mandatory_payment_method`, el modal va directo a los bancos
+(simplificada) o al QR (LigoPay, NAVE), sin selector de medio. Qué medios mandan el
+parámetro se decide en un solo lugar, `KhipuMethods::mandatoryPaymentMethod()`: todos menos
+los de la lista `$withoutMandatory`, hoy `REGULAR_TRANSFER`. Con el parámetro, un cobro de
+transferencia normal de 500 PEN o menos quedaba sin medios en la cuenta de Perú; sin él,
+avanza desde `transfer_url`.
 
 Con el modo activo, tras crear el pedido y el pago, en vez de redirigir el controlador
 muestra `front/embedded.tpl`:
@@ -325,15 +433,21 @@ muestra `front/embedded.tpl`:
   `validate` con `return=ok`; el estado del pedido lo decide la notificación, no esta
   página.
 - Si KWS no carga en 10 s o lanza una excepción, redirige a la URL del medio
-  (`simplified_transfer_url`).
+  (`simplified_transfer_url`, `ligopay_url` o `nave_url`). Al retomar el pago (`resume`)
+  el medio viaja en la dirección (`method`) para elegir esa misma URL; sin él, o con un
+  valor que no se abre en Khipu Web, se usa la de la simplificada.
+- Khipu Web puede llamar al callback más de una vez (con `FORM_TIMEOUT` llegó dos veces):
+  el JS atiende solo el primer resultado. El endpoint de cancelación ya era idempotente.
 - `ERROR` muestra bajo el modal «El pago no se completó: <motivo>» (`exitMessage` o
   `failureReason` del resultado, escritos como texto) y llama al endpoint de cancelación **en
   segundo plano**: la página no navega sola, para que el comprador alcance a leer el motivo;
   cuando el endpoint responde se agrega el enlace «Volver a mi carrito» (o «Ver mi pedido» si
   no se canceló nada). El abandono del comprador se trata así cuando Khipu Web lo informa como
   `ERROR`; cualquier otro resultado va al retorno normal.
-- `startOperation` se llama con `skipExitPage: false`, así Khipu Web muestra su propia página de
-  salida dentro del modal (con `true` el modal se cerraba apenas llegaba el error).
+- `startOperation` se llama con `skipExitPage: true`: el modal se cierra apenas llega el error y
+  el comprador ve el motivo y el enlace «Volver a mi carrito» en la página de la tienda. Con la
+  página de salida de Khipu, su botón «Finalizar y volver» llegaba al cobro que la cancelación ya
+  había borrado y dejaba al comprador en khipu.com en vez de volver a la tienda.
 
 **Endpoint de cancelación — `controllers/front/embedded.php`.** POST con `reference`,
 `payment_id` y `token`. Responde siempre JSON `{"ok": bool, "redirect": url}` (`Cache-Control:
@@ -347,21 +461,113 @@ en orden:
    devuelve nada del pedido: solo el inicio de la tienda.
 3. El pedido sigue en *Esperando pago Khipu*. Si no, no se pregunta a Khipu y se manda al
    retorno normal.
-4. `KhipuEmbeddedRules::canCancel()`: `GET /v3/payments/{id}` debe traer un
-   `transaction_id` igual a la referencia del pedido (el `payment_id` viene del navegador;
-   sin esto, con la referencia propia se podría borrar el pago de otro comprador) y estar
-   `pending` (o sin estado).
-5. `DELETE /v3/payments/{id}`; solo 2xx o 404 cuentan (`deleteSucceeded()`). Cualquier otra
+4. El `payment_id` viene del navegador: tiene que ser el que el pedido tiene guardado
+   (`rememberedPaymentId()`, comparado con `hash_equals`). Un pedido sin id guardado sigue
+   solo con la comprobación del punto siguiente.
+5. `GET /v3/payments/{id}`, decidido por el código HTTP (`paymentLookup()`, ver «Pagos
+   guardados» más abajo):
+   - el pago ya no existe o no es de la cuenta configurada: no se borra nada, el pedido se
+     cancela y sigue en el punto 8;
+   - sin respuesta útil (red, 429, 5xx): no se toca nada;
+   - el pago existe: `KhipuEmbeddedRules::canCancel()` exige un `transaction_id` igual a la
+     referencia del pedido y estado `pending` (o sin estado).
+6. `DELETE /v3/payments/{id}`; solo un 2xx cuenta (`deleteSucceeded()`). Cualquier otra
    cosa deja el pedido abierto y lo registra en el log: cancelarlo con el pago pagable
-   permitiría pagar un pedido cancelado; si nadie paga, lo cancela `cancelExpiredOrders()`.
-6. Se relee el estado del pedido de la base (sin caché). Si ya no está abierto, no se
+   permitiría pagar un pedido cancelado; si nadie paga, lo resuelve `cancelExpiredOrders()`.
+7. Se relee el estado del pedido de la base (sin caché). Si ya no está abierto, no se
    cancela otra vez.
-7. Se cancela (`PS_OS_CANCELED`) y se rehace el carro con `restoreCartOf()` (sin pisar un
+8. Se cancela (`PS_OS_CANCELED`) y se rehace el carro con `restoreCartOf()` (sin pisar un
    carro propio con productos), y se redirige al paso 1 del checkout. Si el carro no se
    puede rehacer, al retorno con `return=cancel`, que muestra el aviso.
 
 Un pedido por clic: PrestaShop crea un pedido nuevo en cada intento, así que no hay lógica
 de reutilizar pagos.
+
+**Pagos guardados: primero el código HTTP.** Todo lo que consulta o borra el pago guardado
+de un pedido decide por el código HTTP antes de leer el cuerpo: un 400 de Khipu trae un
+JSON con su propio campo `status` (el número 400), que no es el estado de ningún pago.
+
+`KhipuEmbeddedRules::paymentLookup()` clasifica el `GET /v3/payments/{id}`
+(`KhipuApi::lookupPayment()`):
+
+| Respuesta | Resultado | Qué significa |
+|---|---|---|
+| 2xx con un objeto | `found` | El cuerpo es el pago; recién ahí se lee su `status` |
+| 2xx con `status: "deleted"` | `gone` | El pago está borrado |
+| 400 | `foreign` | La cuenta configurada no ve el pago: es de otra cuenta (cambio de credenciales) o el id no existe. Confirmado por Khipu: responde siempre 400 en los dos casos, sin código de error en el cuerpo (solo `field` y `message`); el texto de `message` no se usa para decidir |
+| Sin respuesta, 401, 403, 404, 408, 429, 5xx, otro | `unknown` | No se sabe: no se toca nada |
+
+403 es `unknown` a propósito: Khipu lo responde cuando la API key falta, es inválida o no
+se puede verificar, así que habla de la llave y no del pago, que puede seguir siendo
+pagable. Khipu no responde 401. La lista de códigos que cuentan como pago ajeno es
+`KhipuEmbeddedRules::$foreignStatuses` (solo 400).
+
+404 es `unknown` a propósito: no dice nada del pago. Confirmado por Khipu: un pago que no
+existe responde 400 y uno borrado responde 200 con `status: "deleted"`; un 404 puede venir
+de una ruta mal armada o de un proxy.
+
+**Cobro expirado** (medido en sandbox de Perú, hasta 5 min 45 s después de `expires_date`):
+el `GET` responde 200 con `status: "pending"`, igual que uno vivo; solo lo distingue
+comparar `expires_date` con la hora. El `DELETE` responde 200 y después el `GET` da
+`status: "deleted"`. Para el vencimiento es el camino normal: se borra y el pedido se
+cancela. El módulo no manda `expires_date` al crear el pago, así que rige el plazo por
+defecto de Khipu. Sin observar: si Khipu lo pasa más tarde a otro estado y si un cobro
+expirado todavía se puede pagar. Al retomar (`resume`) un cobro `pending` con
+`expires_date` ya pasado no se reutiliza (Khipu Web lo abría sin ningún banco): ver más abajo.
+
+**Primero se consulta, después se borra.** `cancelOpenOrderOutcome()` (el vencimiento, el
+retorno con `return=cancel`, el fallo al crear el pago y retomar con el cobro vencido) hace
+`GET` antes del `DELETE` y decide con la función pura `KhipuEmbeddedRules::beforeDelete()`:
+
+- `pending` con la referencia del pedido: se borra (sigue abajo).
+- `done` del pedido: no se borra ni se cancela (`keep_paid`, nota «Khipu pedido en revisión…»).
+- `verifying`: no se borra ni se cancela (`keep_verifying`), sin nota ni aviso; el
+  vencimiento lo vuelve a mirar en la pasada siguiente. No se sabe si Khipu acepta borrar un
+  cobro en verificación, y el comprador puede estar a mitad de pago.
+- `deleted`: se cancela sin `DELETE`. Un 400: la rama `foreign` de abajo, sin `DELETE`.
+- Sin respuesta útil (0, 403, 404, 429, 5xx…): no se toca nada (`keep_unknown`).
+- Otra referencia u otro estado: no se toca (`keep`).
+
+Hasta la 4.5.1 se borraba primero y se consultaba solo si el `DELETE` fallaba.
+
+El `DELETE` nunca decide solo. Khipu responde 400 para un pago ya pagado, uno ya borrado,
+un id inexistente y uno de otra cuenta, y sus mensajes no los distinguen (confirmado por
+Khipu: «no existe» y «ajeno» comparten uno; «ya borrado» y «ya pagado», otro). Si entre el
+`GET` y el `DELETE` el pago cambió, decide la función pura `KhipuEmbeddedRules::afterDelete()`:
+
+1. `DELETE` 2xx: se cancela el pedido.
+2. `DELETE` sin respuesta, 408, 429 o 5xx: no se toca nada (`keep_unknown`).
+3. Un 4xx (también 404): se consulta el pago y decide `cancelVerdict()`:
+   - `gone`: se cancela;
+   - `foreign`: se cancela y queda una nota privada en el pedido («la cuenta configurada
+     no ve el pago …: no existe o es de otra cuenta») y una línea de severidad 2 en el log
+     (`unseenPaymentLog()`: «Khipu: se canceló el pedido … porque la cuenta configurada no ve su
+     pago … (HTTP …)…», solo cobro, referencia y código, sin datos del comprador; una vez por
+     pedido, porque solo la escribe quien lo cancela). El pago no se pudo borrar: si alguien lo paga, el
+     dinero va a la otra cuenta y esta tienda no recibe notificación válida;
+   - pagado (`done`, mismo `transaction_id`): no se cancela. El pedido queda con la nota
+     «Khipu pedido en revisión: …» y un aviso en el log, una sola vez, y el vencimiento
+     deja de tomarlo. Hay que revisarlo a mano; no se marca pagado solo;
+   - vivo (`pending` u otro estado): sigue en espera, con el aviso «no se pudo borrar el
+     pago» en el log. Nunca se cancela un pedido con el pago vivo. Si quien preguntaba era
+     el vencimiento, el pedido queda además con la nota «Khipu pedido en revisión: el pedido
+     venció, pero Khipu no permitió borrar el pago …» (`livePaymentNote()`), una sola vez,
+     y sale del lote: sin eso el borrado se reintentaba en cada pasada para siempre. Una
+     cancelación del comprador no lo marca (su pago puede estar en verificación). La
+     notificación sigue funcionando: si el pago se paga después, el pedido pasa a pagado;
+   - `unknown`: no se toca nada.
+
+Al retomar (`resume`): `gone` o `foreign` cancelan el pedido, rehacen el carro y llevan al
+checkout a pagar de nuevo (`foreign` con la misma nota y la misma línea de log); un pago ya `done` va al retorno normal; `unknown` muestra «No se
+pudo retomar el pago de este pedido…». Un pago del pedido `pending` cuyo `expires_date` ya
+pasó (`KhipuEmbeddedRules::isExpiredPending()`, con `time()` del servidor; solo una fecha
+ISO 8601 completa, con zona y válida: ausente o ilegible no cuenta como vencido) pasa por
+`restartExpiredPayment()`: `cancelOpenOrderOutcome()` lo borra con las reglas de arriba; si
+el pedido quedó cancelado, deja la nota privada «Khipu: el pago … venció sin pagarse
+(expires_date …)», rehace el carro (si la sesión no tiene uno propio con productos) y vuelve
+al checkout con un aviso (`redirectWithNotifications()`). Si no se canceló: `not_open` o
+`keep_paid` van al retorno normal; `keep` y `keep_unknown` muestran «No se pudo retomar el
+pago…» y el pedido sigue en espera.
 
 ---
 
@@ -513,9 +719,11 @@ devuelta y la API de Khipu no permite reconstruirlo.
 | `KHIPU_TITLE` | Título del checkout (defecto `Khipu`; en blanco cae a `Khipu`) | Sí |
 | `KHIPU_DESCRIPTION` | Descripción bajo cada fila (defecto `Paga con tu banco`; vacía a propósito se respeta) | Sí |
 | `KHIPU_EMBEDDED` | `1` = Embebido (defecto), `0` = Redirección | Sí |
-| `KHIPU_ENABLED_METHODS` | JSON con los ids de medios marcados. Ausente = todos los de la cuenta; una lista, aun vacía, es una selección explícita | Sí |
+| `KHIPU_ENABLED_METHODS` | JSON con los ids de medios marcados. Ausente = todos los revisados; una lista, aun vacía, es una selección explícita | Sí |
+| `KHIPU_REVIEWED_METHODS` | JSON con los ids de medios que el comercio ya revisó en el panel (nunca se achica). Ausente = se llena con los medios de la cuenta en la primera consulta | Sí |
 | `KHIPU_PAYMENT_METHODS_CACHE` | Caché JSON de los medios de pago de la cuenta (5 min; 1 min si falló) más el último resultado bueno | Sí |
 | `KHIPU_UNKNOWN_REF_LOGGED_AT` | Hora (Unix) del último aviso de retorno con referencia desconocida | Sí |
+| `KHIPU_EXPIRY_PAUSED_UNTIL` | Hora (Unix) hasta la que el vencimiento automático está en pausa tras un fallo de Khipu | Sí |
 | `KHIPU_REFUND_NONCE_{id_employee}` | Nonce del formulario de reversa | Sí (por `LIKE`) |
 | `PS_OS_KHIPU_OPEN` | Id del estado *Esperando pago Khipu* | **No** |
 
@@ -525,15 +733,27 @@ modo y medios, y *Billetera de reversas*) y `Tools::getValue()` devuelve `false`
 campo ausente, así que escribir a ciegas borraría el otro panel. Una casilla desmarcada no
 viaja en el POST, por eso el interruptor y la lista de medios envían un campo marcador
 (`embedded_present`, `enabledMethods_present`) cuando se muestran; con el interruptor
-bloqueado (la cuenta no tiene simplificada) no se envía, y el ajuste guardado no se pisa.
+bloqueado (la cuenta no tiene ningún medio que se abra en Khipu Web) no se envía, y el ajuste guardado no se pisa.
 Sin lista de medios de la cuenta (Khipu no respondió y no hay último bueno) tampoco se
 guarda la selección. **Los ajustes nuevos no se migran** (ver §5). Al guardar se invalida `KHIPU_WALLET_CACHE`;
 `KHIPU_PAYMENT_METHODS_CACHE` no se borra a propósito, porque guarda el último resultado
 bueno (`last_good`) y borrarla lo perdería justo si Khipu está caído. Su huella
 `md5(apiKey|merchantID)` la descarta sola si cambian las credenciales. Además, si en el
 mismo POST cambian `apiKey` o `merchantID`, la selección enviada es de la cuenta anterior:
-se descarta `KHIPU_ENABLED_METHODS` (ausente = todos los medios de la cuenta nueva) y no se
-guarda la selección del formulario.
+se descartan `KHIPU_ENABLED_METHODS` y `KHIPU_REVIEWED_METHODS` y no se guarda la selección
+del formulario: la página que se abre al guardar muestra los medios de la cuenta nueva, que
+pasan a revisados y habilitados.
+
+**API Key y llave secreta enmascaradas (desde 4.5.2).** `config.tpl` las dibuja como
+`<input type="password" autocomplete="new-password">` con el valor `******` si hay una
+guardada (vacío si no); `getContent()` nunca asigna a Smarty la credencial real, solo
+`data_apikey_display`, `data_secretcode_display` y `data_apikey_set`. Al guardar,
+`KhipuCredentials::resolveSubmitted()` resuelve el valor efectivo de cada campo: solo
+asteriscos (`/^\*+$/`) = el guardado; otro valor = ese valor sin espacios sobrantes;
+vacío = se guarda vacío (borra la credencial). La comparación de `credentialsChanged`
+usa esos valores efectivos, así que un guardado con la máscara no descarta
+`KHIPU_ENABLED_METHODS` ni `KHIPU_REVIEWED_METHODS`. Una llave secreta nueva no cuenta
+como cambio de cuenta (como antes).
 
 ---
 
@@ -549,16 +769,24 @@ guarda la selección del formulario.
 5. Crea el estado de pedido **Esperando pago Khipu** (`PS_OS_KHIPU_OPEN`), color `#4169e1`,
    no `logable`, sin correo.
 6. Fija `KHIPU_TITLE` = `Khipu`, `KHIPU_DESCRIPTION` = `Paga con tu banco` y
-   `KHIPU_EMBEDDED` = `1`. `KHIPU_ENABLED_METHODS` no se fija (ausente = todos los de la
-   cuenta).
+   `KHIPU_EMBEDDED` = `1`. `KHIPU_ENABLED_METHODS` no se fija (ausente = todos los
+   revisados), ni `KHIPU_REVIEWED_METHODS` (se llena con la primera lista de la cuenta).
 
 `upgrade/upgrade-4.4.0.php` entrega lo mismo a las tiendas ya instaladas (tabla, hooks,
-tab, ajuste por defecto), todo idempotente. `upgrade-4.4.1.php` y `upgrade-4.5.0.php` no
-hacen nada: existen porque `KhipuVersionTest` exige un archivo por versión. En 4.5.0 no se
+tab, ajuste por defecto), todo idempotente. `upgrade-4.4.1.php`, `upgrade-4.5.0.php` y
+`upgrade-4.5.2.php` no hacen nada: existen porque `KhipuVersionTest` exige un archivo por versión. En 4.5.0 no se
 migran los ajustes nuevos: mientras no existan, el módulo usa sus valores por defecto
 (título `Khipu`, descripción `Paga con tu banco`, Embebido y todos los medios de la cuenta).
 Una tienda que actualiza conserva credenciales, pero debe volver a ingresar título y
 descripción si quiere otros, y revisar los medios marcados.
+
+**4.5.2 no migra el modo de pago, por decisión.** `KHIPU_EMBEDDED` se lee tal como está
+(ausente o distinto de `0` = Embebido), y lo que cambió es qué medios se abren en Khipu Web:
+ahora `SIMPLIFIED_TRANSFER`, `LIGOPAY` y `NAVE`. Una tienda que tenía Embebido pasa a
+embeber todo lo que se puede, sin casos especiales. Eso incluye a las cuentas solo con QR:
+en 4.5.0 el interruptor estaba bloqueado en Redirección por no tener simplificada, pero el
+valor guardado seguía siendo Embebido (el formulario no lo podía cambiar), así que al
+actualizar su QR pasa al modal. Una tienda con `KHIPU_EMBEDDED = 0` no cambia.
 
 > PrestaShop decide si ejecuta un upgrade comparando la versión instalada con la de
 > `config.xml`. Al subir de versión hay que tocar **cuatro** lugares:
@@ -575,7 +803,20 @@ Conserva la tabla `khipu_refund` y el estado de pedido.
 **`cancelExpiredOrders()` no es un cron.** Corre dentro de `hookPaymentOptions()`, es
 decir cuando alguien llega al checkout. En tiendas con poco tráfico, los pedidos vencidos
 pueden quedar en *Esperando pago Khipu* más allá del plazo. Cancela por `date_add` del
-pedido, no por la fecha de creación del pago en Khipu.
+pedido, no por la fecha de creación del pago en Khipu. Si Khipu no responde algo útil para
+un pedido (red, 401/403, 404, 429, 5xx), ese pedido se salta y el lote sigue con el resto:
+uno solo que no se puede resolver no frena a los que vienen detrás (el lote va del más
+antiguo al más nuevo, y antes ese pedido cortaba cada pasada). Si son
+`KhipuEmbeddedRules::SWEEP_UNKNOWN_LIMIT` (2) seguidos, el problema se da por general
+—Khipu caído, API key inválida— y se deja el resto del lote (`sweepStops()`). En los dos
+casos, al terminar la pasada el vencimiento queda en pausa 5 minutos
+(`KHIPU_EXPIRY_PAUSED_UNTIL`), para no repetir las llamadas en cada carga del checkout.
+Límite conocido: dos o más pedidos sin resolver seguidos a la cabeza del lote sí frenan a
+los de atrás. El número es bajo a propósito: cada llamada sin respuesta puede tardar hasta
+15 segundos, y las paga la carga del checkout de un comprador. Los pedidos con la nota «Khipu pedido en revisión» no entran al lote: son los
+que tienen el pago pagado sin notificación y los vencidos cuyo pago sigue vivo y Khipu no
+deja borrar. Quedan en *Esperando pago Khipu* hasta que el comercio los resuelva a mano o
+llegue la notificación.
 
 **`validateOrder()` está sobrescrito.** `khipupayment.php` reimplementa el método de
 `PaymentModule` (~700 líneas copiadas del core, con el ajuste de stock vía `StockManager`).
@@ -627,9 +868,16 @@ instale ahí corre también en PHP 8.
 - `KhipuRefundRulesTest` — validación de montos, parseo de errores, clasificación de desenlaces
 - `KhipuRefundServiceTest` — interpretación de respuestas con transporte inyectado
 - `KhipuApiTest` — medios de pago y creación del pago, también con transporte inyectado
-- `KhipuMethodsTest` — etiquetas, título compuesto, selección, disponibilidad y embebido según la cuenta
-- `KhipuEmbeddedRulesTest` — `payment_id`, URL https y cuándo se puede cancelar el embebido
+- `KhipuMethodsTest` — etiquetas, título compuesto, selección, disponibilidad, medios que se abren en Khipu Web, medio obligatorio y rangos por monto en soles (LigoPay y transferencia normal)
+- `KhipuReviewedMethodsTest` — medios revisados: llenado inicial al actualizar, medio nuevo oculto y marcado en el panel, guardar, desaparece y vuelve, Khipu sin responder, interruptor Embebido
+- `KhipuCheckoutWiringTest` — lee el código: que el checkout, el JS y el panel usen esas reglas
+- `KhipuEmbeddedRulesTest` — `payment_id`, URL https, cuándo se puede cancelar el embebido y qué hacer con un pago guardado según el código HTTP
+- `KhipuExpiredAndOtherPaymentTest` — retomar con el cobro vencido (`expires_date` con la hora del servidor, fechas ilegibles) y notificación de un cobro distinto del guardado (y borrado del último guardado), pedido cancelado que recibe un pago, más su cableado
 - `KhipuVersionTest` — coherencia de versiones
+- `KhipuCredentialsTest` — credenciales enmascaradas: máscara, guardado y la página del panel. El
+  render real de `config.tpl` usa el Smarty de la tienda: se busca en `KHIPU_SMARTY_DIR` (la
+  carpeta `vendor/smarty/smarty` de PrestaShop) o en `/var/www/html/vendor/smarty/smarty`; sin él,
+  ese test se salta
 
 Toda lógica nueva debería poder probarse igual: si necesita red, va en una clase con
 transporte inyectable (`KhipuApi`, `KhipuRefundService`); si es una decisión, va en

@@ -23,14 +23,18 @@ require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuCheckoutController.php
  */
 class KhipuPaymentResumeModuleFrontController extends KhipuCheckoutController
 {
-    protected function getPaymentUrlKey()
-    {
-        return 'simplified_transfer_url';
-    }
-
+    /**
+     * El medio con que se creó el pago viaja en la dirección (`method`); solo
+     * decide qué URL de Khipu queda de respaldo si Khipu Web no carga. Una
+     * dirección sin medio (las de la 4.5.0) o con uno que no se abre en Khipu
+     * Web cae a la transferencia simplificada, el único medio embebido de
+     * entonces.
+     */
     protected function getMethodId()
     {
-        return 'SIMPLIFIED_TRANSFER';
+        $method = Tools::getValue('method');
+
+        return KhipuMethods::opensInKhipuWeb($method) ? $method : KhipuMethods::SIMPLIFIED;
     }
 
     protected function resumesOrder(): bool

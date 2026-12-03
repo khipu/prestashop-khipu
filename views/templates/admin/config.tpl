@@ -61,8 +61,9 @@
                             <span class="khipu-help label-tooltip" data-toggle="tooltip" title="{$khipu_tip|escape:'html':'UTF-8'}">?</span>
                         </label>
                         <div class="col-sm-9">
-                            <input type="text" name="apiKey" class="form-control" id="apiKey"
-                                   value="{$data_apiKey|escape:'htmlall':'UTF-8'}"/>
+                            <input type="password" name="apiKey" class="form-control" id="apiKey"
+                                   autocomplete="new-password" spellcheck="false"
+                                   value="{$data_apikey_display|escape:'htmlall':'UTF-8'}"/>
                         </div>
                     </div>
                     <div class="form-group row">
@@ -82,8 +83,9 @@
                             <span class="khipu-help label-tooltip" data-toggle="tooltip" title="{$khipu_tip|escape:'html':'UTF-8'}">?</span>
                         </label>
                         <div class="col-sm-9">
-                            <input type="text" name="secretCode" class="form-control" id="secretCode"
-                                   value="{$data_secretcode|escape:'htmlall':'UTF-8'}"/>
+                            <input type="password" name="secretCode" class="form-control" id="secretCode"
+                                   autocomplete="new-password" spellcheck="false"
+                                   value="{$data_secretcode_display|escape:'htmlall':'UTF-8'}"/>
                         </div>
                     </div>
 
@@ -139,7 +141,7 @@
                                    aria-label="{$khipu_aria|escape:'html':'UTF-8'}"
                                    {if $embedded_available && $data_embedded}checked="checked"{/if}
                                    {if !$embedded_available}disabled="disabled"{/if}/>
-                            <p class="help-block">{l s='Embebido solo es efectivo para el medio de pago transferencia simplificada.' mod='khipupayment'}</p>
+                            <p class="help-block">{l s='Embebido no funciona para «Transferencia normal»: ese medio de pago siempre va por redirección.' mod='khipupayment'}</p>
                         </div>
                     </div>
 
@@ -152,16 +154,21 @@
                             {if $account_methods|@count > 0}
                                 <input type="hidden" name="enabledMethods_present" value="1"/>
                                 {foreach from=$account_methods item=method}
+                                    <input type="hidden" name="shownMethods[]" value="{$method.id|escape:'html':'UTF-8'}"/>
                                     <div class="checkbox">
                                         <label>
                                             <input type="checkbox" name="enabledMethods[]"
                                                    value="{$method.id|escape:'html':'UTF-8'}"
                                                    {if $method.checked}checked="checked"{/if}/>
                                             {$method.label|escape:'html':'UTF-8'}
+                                            {if $method.is_new}
+                                                <span class="label label-warning">{l s='Nuevo' mod='khipupayment'}</span>
+                                                <span class="help-block">{l s='Khipu habilitó este medio en tu cuenta. No se ofrece en el checkout hasta que lo marques y guardes.' mod='khipupayment'}</span>
+                                            {/if}
                                         </label>
                                     </div>
                                 {/foreach}
-                            {elseif !$data_apiKey || !$data_merchantid}
+                            {elseif !$data_apikey_set || !$data_merchantid}
                                 <p class="help-block">{l s='Guarda tus credenciales para ver los medios de pago disponibles.' mod='khipupayment'}</p>
                             {elseif $account_methods_error}
                                 <p class="help-block">{l s='No se pudieron consultar los medios de pago de tu cuenta. Se conserva la selección guardada.' mod='khipupayment'}</p>
