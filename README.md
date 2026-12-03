@@ -97,6 +97,9 @@ Khipu. Si el pago embebido termina en error (incluido el abandono, cuando Khipu 
   vigente, el pedido no se cancela (nunca se cancela un pedido cuyo cobro se puede pagar).
   Queda una sola vez con la nota «Khipu pedido en revisión» y sale del vencimiento
   automático, en vez de reintentarse en cada visita al checkout.
+- **Cancelar dentro del modal vuelve a la tienda.** Si el comprador cancela o el pago
+  falla en Khipu Web, el modal se cierra y la página de pago muestra el motivo con el
+  enlace «Volver a mi carrito», sin pasar por la pantalla final de Khipu.
 - **Volver de Khipu cancelando un pedido que ya está pagado** lleva a la confirmación del
   pedido. Antes llevaba al inicio de la tienda.
 - **Se consulta el cobro antes de borrarlo.** Al cancelar un pedido (vencimiento, el
