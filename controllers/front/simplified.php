@@ -22,22 +22,8 @@ require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuCheckoutController.php
  */
 class KhipuPaymentSimplifiedModuleFrontController extends KhipuCheckoutController
 {
-    protected function getPaymentUrlKey()
-    {
-        return 'simplified_transfer_url';
-    }
-
     protected function getMethodId()
     {
         return 'SIMPLIFIED_TRANSFER';
-    }
-
-    /**
-     * Khipu Web solo existe para la simplificada; el módulo decide si está
-     * encendido en el panel y disponible en la cuenta.
-     */
-    protected function usesEmbedded(): bool
-    {
-        return (bool)$this->module->isEmbeddedActive();
     }
 }

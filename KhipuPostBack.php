@@ -143,10 +143,45 @@ class KhipuPostback
         // La firma prueba que el aviso es de Khipu, no que el pago esté hecho:
         // se confirma con Khipu antes de marcar nada.
         $api = new KhipuApi(Configuration::get('KHIPU_API_KEY'));
-        $verdict = KhipuEmbeddedRules::notificationVerdict(
-            $api->getPayment((string)$paymentResponse['payment_id']),
-            (string)$order->reference
-        );
+        $paymentId = (string)$paymentResponse['payment_id'];
+        $module = Module::getInstanceByName('khipupayment');
+        $storedPaymentId = $module ? $module->rememberedPaymentId($order) : null;
+        $otherPayment = !KhipuEmbeddedRules::isStoredPayment($paymentId, $storedPaymentId);
+
+        if ($otherPayment) {
+            // Otro pago con la referencia de este pedido. Antes bastaba la
+            // referencia y el estado para darlo por pagado. Ahora Khipu tiene
+            // que confirmar, con las credenciales de la tienda, que es de esta
+            // cuenta, está pagado y trae la referencia, el monto y la moneda
+            // del pedido.
+            $found = $api->lookupPayment($paymentId);
+            $verdict = KhipuEmbeddedRules::otherPaymentVerdict(
+                $found['status'],
+                $found['data'],
+                (string)$order->reference,
+                $orderTotal,
+                (string)$currency->iso_code,
+                $precision
+            );
+
+            if ('reject' === $verdict) {
+                PrestaShopLogger::addLog(
+                    'Khipu: se rechazó una notificación del pago ' . $paymentId . ' para el pedido ' . $order->reference
+                        . ', que tiene guardado el pago ' . $storedPaymentId . '. Khipu no confirmó que ese pago sea'
+                        . ' de esta cuenta, esté pagado y tenga la referencia, el monto y la moneda del pedido'
+                        . ' (HTTP ' . (int)$found['status'] . '). El pedido no se tocó.',
+                    2, null, 'Order', (int)$order->id, true
+                );
+
+                return array(400, 'Notification rejected [Payment ' . $paymentId . ' is not the one stored for order '
+                    . $order->reference . ' and could not be confirmed]');
+            }
+        } else {
+            $verdict = KhipuEmbeddedRules::notificationVerdict(
+                $api->getPayment($paymentId),
+                (string)$order->reference
+            );
+        }
 
         if ('retry' === $verdict) {
             return array(500, 'Payment status could not be confirmed, retry later');
@@ -160,6 +195,25 @@ class KhipuPostback
             return array(200, 'Payment not completed yet, nothing to do');
         }
 
+        // El pedido ya estaba cancelado cuando llegó un pago confirmado: no se
+        // revive. Antes pasaba a «Pago aceptado», se facturaba, volvía a
+        // descontar el stock que la cancelación había devuelto y se le
+        // mandaba el correo al comprador. Ahora queda como está, con una nota
+        // para el comercio (una sola, aunque Khipu repita la notificación) y
+        // una línea en el log. Se responde 200: reintentar no cambia nada.
+        // Un pago ya registrado en el pedido (lo canceló el comercio después
+        // de pagado) sigue el camino de siempre, que no cambia el estado.
+        try {
+            if ((int)$order->current_state === (int)Configuration::get('PS_OS_CANCELED')
+                && !$this->hasPaymentRow($order, $paymentId)) {
+                return $this->keepCanceledOrder($order, $module, $paymentId, $paymentResponse, $currency, $precision);
+            }
+        } catch (Exception $e) {
+            http_response_code(500);
+
+            return array(500, 'Could not record payment');
+        }
+
         // Si algo falla al registrar el pago se responde 500 para que Khipu
         // reintente: con un 200 dejaría de notificar y el pedido se quedaría
         // sin pagar o sin payment_id, es decir, sin reversa. La base de datos
@@ -167,7 +221,15 @@ class KhipuPostback
         // PDO, y antes de este try esa excepción terminaba en el 400 que se
         // fija al principio.
         $error = '';
+        $alreadyRecorded = true;
+        $wasPaid = false;
         try {
+            // Para la nota de un pago distinto del guardado (más abajo).
+            if ($otherPayment) {
+                $alreadyRecorded = $this->hasPaymentRow($order, $paymentId);
+                $wasPaid = $this->hasPaidState($order);
+            }
+
             // Solo se marca pagado un pedido que nunca lo estuvo. Comparar con
             // el estado actual no bastaba: un pedido enviado, entregado o
             // reembolsado tampoco está en PS_OS_PAYMENT, y un reintento de
@@ -191,6 +253,13 @@ class KhipuPostback
         } catch (Exception $e) {
             $stored = false;
             $error = $e->getMessage();
+        }
+
+        // Solo la primera vez: un reintento de Khipu encuentra el payment_id
+        // ya guardado en la fila de pago y no repite la nota.
+        if ($stored && $otherPayment && $module && !$alreadyRecorded) {
+            $module->addPrivateNote($order, KhipuEmbeddedRules::paidWithOtherPaymentNote($paymentId, $storedPaymentId, $wasPaid));
+            $this->deleteStoredPayment($order, $module, $api, $storedPaymentId);
         }
 
         if (!$stored) {
@@ -293,6 +362,122 @@ class KhipuPostback
         // medio de pago se copia del pedido y no se deja en null: la columna es
         // NOT NULL y con MySQL en modo estricto el INSERT fallaría.
         return (bool)$order->addOrderPayment((float)$paymentResponse['amount'], $order->payment, $payment_id);
+    }
+
+    /**
+     * Pedido cancelado que recibe un pago confirmado: nota para el comercio
+     * (una sola) y una línea en el log, sin cambiar el pedido.
+     *
+     * @return array array(código HTTP, cuerpo de la respuesta)
+     */
+    private function keepCanceledOrder(Order $order, $module, $paymentId, array $paymentResponse, $currency, $precision)
+    {
+        $note = KhipuEmbeddedRules::canceledOrderPaidNote(
+            $paymentId,
+            $paymentResponse['amount'],
+            (string)$currency->iso_code,
+            $precision
+        );
+
+        if ($this->hasNote($order, $note)) {
+            return array(200, 'Order already canceled, payment noted');
+        }
+
+        if ($module) {
+            $module->addPrivateNote($order, $note);
+        }
+
+        // addPrivateNote() no lanza si falla: sin la nota el comercio no se
+        // entera, así que se pide reintento.
+        if (!$this->hasNote($order, $note)) {
+            http_response_code(500);
+            PrestaShopLogger::addLog(
+                'Khipu: no se pudo guardar la nota del pago ' . $paymentId . ' del pedido cancelado '
+                    . $order->reference . '; se respondió 500 para que Khipu reintente.',
+                3, null, 'Order', (int)$order->id, true
+            );
+
+            return array(500, 'Could not record payment');
+        }
+
+        PrestaShopLogger::addLog(
+            'Khipu: llegó el pago confirmado del cobro ' . $paymentId . ' para el pedido ' . $order->reference
+                . ', que ya estaba cancelado. El pedido no cambió de estado; quedó una nota para el comercio.',
+            3, null, 'Order', (int)$order->id, true
+        );
+
+        return array(200, 'Order already canceled, payment noted');
+    }
+
+    /**
+     * Si el pedido ya tiene esta nota privada, exacta.
+     *
+     * @param string $note
+     *
+     * @return bool
+     */
+    private function hasNote(Order $order, $note)
+    {
+        return (bool)Db::getInstance()->getValue(
+            'SELECT 1 FROM `' . _DB_PREFIX_ . 'message` WHERE `id_order` = ' . (int)$order->id
+                . ' AND `private` = 1 AND `message` = \'' . pSQL($note) . '\'',
+            false
+        );
+    }
+
+    /**
+     * Tras aceptar el pago de otro cobro, borra en Khipu el último cobro
+     * guardado del pedido para que no se pague dos veces. La regla de
+     * siempre: GET antes; pagado, en verificación o desconocido no se toca.
+     * Si no se puede borrar, queda una nota para el comercio.
+     *
+     * @param string $storedPaymentId
+     */
+    private function deleteStoredPayment(Order $order, $module, KhipuApi $api, $storedPaymentId)
+    {
+        $found = $api->lookupPayment($storedPaymentId);
+        $action = KhipuEmbeddedRules::storedPaymentAfterOther($found['status'], $found['data'], (string)$order->reference);
+
+        if ('gone' === $action) {
+            return;
+        }
+
+        $status = (int)$found['status'];
+
+        if ('delete' === $action) {
+            $status = (int)$api->deletePayment($storedPaymentId);
+
+            if (KhipuEmbeddedRules::deleteSucceeded($status)) {
+                return;
+            }
+
+            $action = 'delete_failed';
+        }
+
+        $module->addPrivateNote($order, KhipuEmbeddedRules::storedPaymentNotDeletedNote($storedPaymentId, $action, $status));
+        PrestaShopLogger::addLog(
+            'Khipu: el pedido ' . $order->reference . ' se pagó con otro cobro y su último cobro guardado ('
+                . $storedPaymentId . ') no se pudo borrar (' . $action . ', HTTP ' . $status . ').',
+            2, null, 'Order', (int)$order->id, true
+        );
+    }
+
+    /**
+     * Si el pedido ya tiene una fila de pago con este payment_id.
+     *
+     * @param string $paymentId
+     *
+     * @return bool
+     */
+    private function hasPaymentRow(Order $order, $paymentId)
+    {
+        foreach ($order->getOrderPaymentCollection() as $payment) {
+            if ((string)$payment->transaction_id === (string)$paymentId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

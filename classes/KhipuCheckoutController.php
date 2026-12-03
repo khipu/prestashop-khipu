@@ -17,22 +17,28 @@ require_once dirname(__FILE__) . '/KhipuEmbeddedRules.php';
 /**
  * Tronco común del checkout de Khipu.
  *
- * Los dos medios de pago —transferencia simplificada y transferencia normal—
- * hacen exactamente lo mismo: crean el pedido en espera de pago, le piden el
- * pago a Khipu y redirigen al pagador. Lo único que cambia entre ellos es qué
- * URL de la respuesta se usa.
- *
- * Estaban copiados enteros en dos archivos, así que cada arreglo había que
- * hacerlo dos veces.
+ * Todos los medios de pago hacen lo mismo: crean el pedido en espera de pago,
+ * le piden a Khipu un pago de ese medio (limitado con `mandatory_payment_method`) y
+ * mandan al pagador a pagarlo: dentro de la tienda, en el modal de Khipu Web,
+ * si el modo es Embebido y el medio se abre en Khipu Web (transferencia
+ * simplificada, LigoPay, NAVE); si no, redirigido a la URL propia del medio.
+ * La transferencia normal siempre redirige, y su pago se crea sin limitar el
+ * medio (ver KhipuMethods::mandatoryPaymentMethod()).
+ * Lo único que declara cada controlador es su medio.
  */
 abstract class KhipuCheckoutController extends ModuleFrontController
 {
     /**
-     * Clave de la respuesta de Khipu con la URL a la que se manda al pagador.
+     * Clave de la respuesta de Khipu con la URL del medio en el sitio de
+     * Khipu: a ella se redirige, y en el embebido es el respaldo si Khipu Web
+     * no carga.
      *
      * @return string
      */
-    abstract protected function getPaymentUrlKey();
+    protected function getPaymentUrlKey()
+    {
+        return (string)KhipuMethods::urlKey($this->getMethodId());
+    }
 
     /**
      * Id del medio en la API de Khipu (REGULAR_TRANSFER, SIMPLIFIED_TRANSFER,
@@ -44,14 +50,19 @@ abstract class KhipuCheckoutController extends ModuleFrontController
     abstract protected function getMethodId();
 
     /**
-     * Si el pago se abre embebido en la tienda (Khipu Web) en vez de redirigir
-     * al pagador. Solo la transferencia simplificada lo tiene.
+     * Si el pago se abre embebido en la tienda (modal de Khipu Web) en vez de
+     * redirigir al pagador: el comercio dejó el modo en Embebido y el medio se
+     * abre en Khipu Web (transferencia simplificada, LigoPay o NAVE). La
+     * transferencia normal siempre redirige.
+     *
+     * Que la cuenta tenga el medio ya lo comprobó initContent() antes de crear
+     * nada.
      *
      * @return bool
      */
     protected function usesEmbedded(): bool
     {
-        return false;
+        return KhipuMethods::opensInKhipuWeb($this->getMethodId()) && $this->module->isEmbeddedEnabled();
     }
 
     /**
@@ -120,7 +131,54 @@ abstract class KhipuCheckoutController extends ModuleFrontController
 
         $paymentId = $this->module->rememberedPaymentId($order);
         $api = new KhipuApi(Configuration::get('KHIPU_API_KEY'));
-        $payment = (null !== $paymentId && $this->module->isEmbeddedActive()) ? $api->getPayment($paymentId) : null;
+        // Primero el código HTTP: el cuerpo de un error no es un pago.
+        $found = (null !== $paymentId && $this->module->isEmbeddedActive())
+            ? $api->lookupPayment($paymentId)
+            : array('status' => 0, 'data' => array());
+        $lookup = KhipuEmbeddedRules::paymentLookup($found['status'], $found['data']);
+        $payment = (KhipuEmbeddedRules::LOOKUP_FOUND === $lookup) ? $found['data'] : null;
+        $validate = $link->getModuleLink($this->module->name, 'validate', array(
+            'return' => 'ok',
+            'reference' => $order->reference,
+            'cartId' => (int)$order->id_cart,
+        ), true);
+
+        // El pago ya no existe o no es de la cuenta configurada (el comercio
+        // cambió de credenciales): acá no se puede pagar ni borrar. Se cancela
+        // el pedido y el comprador vuelve al checkout con su carro, a pagar de
+        // nuevo.
+        if (KhipuEmbeddedRules::LOOKUP_GONE === $lookup || KhipuEmbeddedRules::LOOKUP_FOREIGN === $lookup) {
+            if (!$this->module->cancelOrderOfUnseenPayment($order, $paymentId, $lookup, (int)$found['status'])) {
+                // Otra petición lo cambió mientras tanto: decide el retorno normal.
+                Tools::redirect($validate);
+
+                return;
+            }
+
+            // No se le pisa a la sesión un carro propio con productos.
+            $sessionCart = $this->context->cart;
+            $sessionCartIsUsable = Validate::isLoadedObject($sessionCart)
+                && $sessionCart->nbProducts() && !$sessionCart->orderExists();
+
+            if (!$sessionCartIsUsable && !$this->module->restoreCartOf($order)) {
+                $this->displayKhipuError(
+                    'El pago de este pedido ya no está disponible y el pedido se canceló. No se pudo recuperar el carro, quizás porque algún producto ya no está disponible: vuelve a agregar los productos.'
+                );
+
+                return;
+            }
+
+            Tools::redirect($checkout);
+
+            return;
+        }
+
+        // Ya está pagado en Khipu: el retorno normal muestra el pedido.
+        if (KhipuEmbeddedRules::isPaidPaymentOf($order->reference, $payment)) {
+            Tools::redirect($validate);
+
+            return;
+        }
 
         // Mismo criterio que la cancelación: el pago es de este pedido y sigue
         // pendiente.
@@ -134,7 +192,21 @@ abstract class KhipuCheckoutController extends ModuleFrontController
             return;
         }
 
-        $fallback = isset($payment['simplified_transfer_url']) ? $payment['simplified_transfer_url'] : '';
+        // Vencido: Khipu lo sigue dando por `pending`, pero Khipu Web lo abre
+        // sin ningún banco y el comprador quedaba atascado. Se borra en Khipu
+        // (la regla de siempre: si ya se está pagando o no se sabe, no se
+        // toca), se cancela el pedido y el comprador vuelve al checkout con su
+        // carro, a pagar con un cobro nuevo.
+        if (KhipuEmbeddedRules::isExpiredPending($payment, time())) {
+            $this->restartExpiredPayment($order, $paymentId, $payment, $checkout, $validate);
+
+            return;
+        }
+
+        // El respaldo es la URL del medio con que se creó el pago (el medio
+        // viaja en la dirección de `resume`, ver displayEmbedded()).
+        $urlKey = $this->getPaymentUrlKey();
+        $fallback = isset($payment[$urlKey]) ? $payment[$urlKey] : '';
         $this->displayEmbedded(
             $order,
             $paymentId,
@@ -146,6 +218,61 @@ abstract class KhipuCheckoutController extends ModuleFrontController
                     'cartId' => (int)$order->id_cart,
                 ), true)
         );
+    }
+
+    /**
+     * Retomar un pedido cuyo pago venció sin pagarse: borra el pago, cancela
+     * el pedido, rehace el carro y vuelve al checkout con un aviso.
+     *
+     * @param string $paymentId el guardado en el pedido
+     * @param array  $payment   lo que Khipu respondió de ese pago (pending y vencido)
+     * @param string $checkout  dirección del checkout
+     * @param string $validate  retorno normal del pedido
+     */
+    private function restartExpiredPayment(Order $order, $paymentId, array $payment, $checkout, $validate)
+    {
+        // cancelOpenOrderOutcome() borra el pago y, si Khipu no lo deja, lo
+        // vuelve a consultar: pagado o en verificación queda como está.
+        $outcome = $this->module->cancelOpenOrderOutcome($order);
+
+        if (KhipuEmbeddedRules::ORDER_CANCELED !== $outcome) {
+            // Se pagó mientras tanto, otra petición lo cambió, o figura pagado:
+            // decide el retorno normal.
+            if (KhipuEmbeddedRules::ORDER_NOT_OPEN === $outcome || KhipuEmbeddedRules::KEEP_PAID === $outcome) {
+                Tools::redirect($validate);
+
+                return;
+            }
+
+            $this->displayKhipuError(
+                'No se pudo retomar el pago de este pedido. Si ya pagaste, la confirmación llegará a tu correo; si no, vuelve a intentarlo más tarde desde el carro.',
+                array(),
+                $checkout
+            );
+
+            return;
+        }
+
+        $this->module->addPrivateNote(
+            $order,
+            KhipuEmbeddedRules::expiredPaymentNote($paymentId, (string)$payment['expires_date'])
+        );
+
+        // No se le pisa a la sesión un carro propio con productos.
+        $sessionCart = $this->context->cart;
+        $sessionCartIsUsable = Validate::isLoadedObject($sessionCart)
+            && $sessionCart->nbProducts() && !$sessionCart->orderExists();
+
+        if (!$sessionCartIsUsable && !$this->module->restoreCartOf($order)) {
+            $this->displayKhipuError(
+                'El plazo para pagar este pedido con Khipu venció y el pedido se canceló. No se pudo recuperar el carro, quizás porque algún producto ya no está disponible: vuelve a agregar los productos.'
+            );
+
+            return;
+        }
+
+        $this->warning[] = 'El plazo para pagar tu pedido con Khipu venció y el pedido se canceló. Tu carro sigue aquí: vuelve a elegir un medio de pago para pagarlo.';
+        $this->redirectWithNotifications($checkout);
     }
 
     public function initContent()
@@ -166,9 +293,26 @@ abstract class KhipuCheckoutController extends ModuleFrontController
         // Un medio que la cuenta no tiene o el comercio desmarcó no se paga por
         // la URL directa: se corta antes de crear el pedido, igual que si el
         // carro no se pudiera pagar.
-        if (!in_array($this->getMethodId(), $this->module->getVisibleMethodIds(), true)
+        if (!Validate::isLoadedObject($cart)
+            || !in_array($this->getMethodId(), $this->module->getVisibleMethodIds(), true)
             || !$this->canPayCart($cart)) {
             Tools::redirect($this->context->link->getPageLink('order', true, null, 'step=1'));
+
+            return;
+        }
+
+        // Tampoco uno que no sirve para el monto del carro (en soles: LigoPay
+        // sobre su tope, transferencia normal bajo el corte; ver KhipuMethods).
+        // LigoPay quedaría sin cómo pagarse y la transferencia normal abriría
+        // LigoPay en Khipu. El comprador ve por qué y vuelve a elegir.
+        if (!in_array($this->getMethodId(), $this->module->getCheckoutMethodIds($cart), true)) {
+            $message = KhipuMethods::amountOutOfRangeMessage($this->getMethodId());
+            if (null === $message) {
+                Tools::redirect($this->context->link->getPageLink('order', true, null, 'step=1'));
+
+                return;
+            }
+            $this->displayKhipuError($message, array(), $this->context->link->getPageLink('order', true));
 
             return;
         }
@@ -312,7 +456,11 @@ abstract class KhipuCheckoutController extends ModuleFrontController
                 'reference' => $order->reference,
                 'cartId' => (int)$order->id_cart,
             )),
-            'resume_url' => $link->getModuleLink($this->module->name, 'resume', array('reference' => $order->reference), true),
+            // Lleva el medio: al retomar, el respaldo es la URL de ese medio.
+            'resume_url' => $link->getModuleLink($this->module->name, 'resume', array(
+                'reference' => $order->reference,
+                'method' => $this->getMethodId(),
+            ), true),
             'fallback_url' => $fallbackUrl,
             'cancel_url' => $link->getModuleLink($this->module->name, 'embedded', array(), true),
             'reference' => $order->reference,
@@ -465,7 +613,7 @@ abstract class KhipuCheckoutController extends ModuleFrontController
         $link = $this->context->link;
         $isoCode = Currency::getCurrencyInstance((int)$order->id_currency)->iso_code;
 
-        return array(
+        $payload = array(
             'subject' => Configuration::get('PS_SHOP_NAME') . ' Carro #' . $cart->id,
             'currency' => $isoCode,
             // Exactamente el número con que KhipuPostBack compara al recibir la
@@ -492,6 +640,18 @@ abstract class KhipuCheckoutController extends ModuleFrontController
             'payer_email' => $this->context->customer->email,
             'notify_api_version' => '3.0',
         );
+
+        // El pago se limita al medio de la fila que eligió el comprador, en
+        // Embebido y en Redirección: Khipu Web va directo a los bancos o al QR
+        // sin ofrecer otro medio. Va uno solo; la API no acepta combinaciones.
+        // Qué medios lo mandan se decide solo en mandatoryPaymentMethod(): la
+        // transferencia normal no.
+        $mandatory = KhipuMethods::mandatoryPaymentMethod($this->getMethodId());
+        if (null !== $mandatory) {
+            $payload['mandatory_payment_method'] = $mandatory;
+        }
+
+        return $payload;
     }
 
     /**

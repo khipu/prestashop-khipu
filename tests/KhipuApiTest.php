@@ -276,4 +276,19 @@ class KhipuApiTest extends TestCase
 
         $this->assertSame(0, $api->deletePayment('abc'));
     }
+
+    public function testLookupPaymentEntregaElCodigoHttpJuntoAlCuerpo()
+    {
+        $spy = array();
+        $body = '{"status":400,"message":"Error de validación"}';
+        $api = new KhipuApi('KEY', $this->fakeTransport(array('status' => 400, 'body' => $body), $spy));
+
+        $found = $api->lookupPayment('abc');
+
+        $this->assertSame(400, $found['status']);
+        $this->assertSame(400, $found['data']['status']);
+        $this->assertSame('https://payment-api.khipu.com/v3/payments/abc', $spy['url']);
+        // Y getPayment() no lo entrega como si fuera un pago.
+        $this->assertNull($api->getPayment('abc'));
+    }
 }

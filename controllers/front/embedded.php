@@ -76,32 +76,58 @@ class KhipuPaymentEmbeddedModuleFrontController extends ModuleFrontController
 
         $api = new KhipuApi(Configuration::get('KHIPU_API_KEY'));
 
-        // El payment_id viene del navegador: se comprueba en Khipu que el pago
-        // sea de este pedido ANTES de borrarlo.
-        if (!KhipuEmbeddedRules::canCancel($order->reference, $isOpen, $api->getPayment($paymentId))) {
+        // El payment_id viene del navegador: tiene que ser el que el pedido
+        // tiene guardado. Sin esto, un id inventado al que Khipu responda «no
+        // es de esta cuenta» cancelaría el pedido con su pago real aún pagable.
+        // (Un pedido sin id guardado sigue por el camino de siempre.)
+        $stored = $this->module->rememberedPaymentId($order);
+
+        if (null !== $stored && !hash_equals($stored, $paymentId)) {
             $this->respond(false, $fallback);
         }
 
-        $status = $api->deletePayment($paymentId);
+        // Primero el código HTTP: el cuerpo de un error no es un pago.
+        $found = $api->lookupPayment($paymentId);
+        $lookup = KhipuEmbeddedRules::paymentLookup($found['status'], $found['data']);
 
-        if (!KhipuEmbeddedRules::deleteSucceeded($status)) {
-            // Si Khipu no aceptó borrarlo, cancelar el pedido dejaría un pago
-            // que se puede pagar contra un pedido cancelado. Queda abierto: la
-            // notificación o cancelExpiredOrders deciden.
-            PrestaShopLogger::addLog(
-                'Khipu: no se pudo borrar el pago embebido del pedido ' . $order->reference
-                    . ' (HTTP ' . (int)$status . '). El pedido sigue en espera de pago.',
-                2, null, 'Order', (int)$order->id, true
-            );
-            $this->respond(false, $fallback);
-        }
+        if (null !== $stored
+            && (KhipuEmbeddedRules::LOOKUP_GONE === $lookup || KhipuEmbeddedRules::LOOKUP_FOREIGN === $lookup)) {
+            // El pago ya no existe o no es de la cuenta configurada: no hay
+            // nada que borrar ni forma de pagarlo acá. Se cancela el pedido
+            // para que el comprador recupere el carro.
+            if (!$this->module->cancelOrderOfUnseenPayment($order, $stored, $lookup, (int)$found['status'])) {
+                $this->respond(false, $fallback);
+            }
+        } else {
+            // Se comprueba en Khipu que el pago sea de este pedido y siga
+            // pendiente ANTES de borrarlo. Sin respuesta útil (429, 5xx, red)
+            // no se toca nada.
+            if (KhipuEmbeddedRules::LOOKUP_FOUND !== $lookup
+                || !KhipuEmbeddedRules::canCancel($order->reference, $isOpen, $found['data'])) {
+                $this->respond(false, $fallback);
+            }
 
-        // Mientras se hablaba con Khipu otra petición (un segundo clic,
-        // cancelExpiredOrders) pudo cambiar el pedido: cancelOpenOrder lo relee
-        // con el candado y, si ya no está abierto, no lo cancela otra vez ni se
-        // rehace el carro de nuevo. El pago ya se borró arriba.
-        if (!$this->module->cancelOpenOrder($order, false)) {
-            $this->respond(false, $fallback);
+            $status = $api->deletePayment($paymentId);
+
+            if (!KhipuEmbeddedRules::deleteSucceeded($status)) {
+                // Si Khipu no aceptó borrarlo, cancelar el pedido dejaría un pago
+                // que se puede pagar contra un pedido cancelado. Queda abierto: la
+                // notificación o cancelExpiredOrders deciden.
+                PrestaShopLogger::addLog(
+                    'Khipu: no se pudo borrar el pago embebido del pedido ' . $order->reference
+                        . ' (HTTP ' . (int)$status . '). El pedido sigue en espera de pago.',
+                    2, null, 'Order', (int)$order->id, true
+                );
+                $this->respond(false, $fallback);
+            }
+
+            // Mientras se hablaba con Khipu otra petición (un segundo clic,
+            // cancelExpiredOrders) pudo cambiar el pedido: cancelOpenOrder lo relee
+            // con el candado y, si ya no está abierto, no lo cancela otra vez ni se
+            // rehace el carro de nuevo. El pago ya se borró arriba.
+            if (!$this->module->cancelOpenOrder($order, false)) {
+                $this->respond(false, $fallback);
+            }
         }
 
         // Igual que el retorno con return=cancel: no se le pisa a la sesión un

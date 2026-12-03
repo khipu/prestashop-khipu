@@ -69,19 +69,41 @@ class KhipuPaymentValidateModuleFrontController extends ModuleFrontController
             }
 
             $canceledState = (int)Configuration::get('PS_OS_CANCELED');
-            $stillOpen = false;
+            $outcomes = array();
+            $paidOrder = null;
             foreach ($orders as $order) {
-                if ($order->current_state == (int)Configuration::get('PS_OS_KHIPU_OPEN')
-                    && !$this->module->cancelOpenOrder($order)
-                ) {
-                    $stillOpen = true;
+                if ($order->current_state == (int)Configuration::get('PS_OS_KHIPU_OPEN')) {
+                    $outcome = $this->module->cancelOpenOrderOutcome($order);
+                    $outcomes[] = $outcome;
+
+                    // El pago figura pagado en Khipu y la notificación aún no
+                    // marcó el pedido: se trata igual que uno ya pagado.
+                    if (null === $paidOrder && KhipuEmbeddedRules::KEEP_PAID === $outcome) {
+                        $paidOrder = $order;
+                    }
+                }
+
+                if (null === $paidOrder && $this->hasBeenPaid($order, $canceledState)) {
+                    $paidOrder = $order;
                 }
             }
 
-            // Khipu no aceptó borrar el pago (o la notificación llegó justo
-            // ahora): el pedido sigue en espera. Rehacer el carro dejaría
+            $target = KhipuEmbeddedRules::cancelReturnTarget($outcomes, null !== $paidOrder);
+
+            // El pedido resultó pagado (la notificación llegó mientras el
+            // comprador volvía, o Khipu ya da el pago por pagado): no hay nada
+            // que cancelar. Antes iba al inicio de la tienda o a un checkout
+            // vacío, y el comprador que pagó no veía su pedido.
+            if (KhipuEmbeddedRules::RETURN_CONFIRMATION === $target) {
+                $this->redirectToConfirmation($paidOrder, $customer, $cart_id);
+
+                return;
+            }
+
+            // Khipu no aceptó borrar el pago y el pago sigue vivo, o no se
+            // pudo saber: el pedido sigue en espera. Rehacer el carro dejaría
             // comprar dos veces lo mismo; se vuelve al inicio de la tienda.
-            if ($stillOpen) {
+            if (KhipuEmbeddedRules::RETURN_HOME === $target) {
                 Tools::redirect(Context::getContext()->link->getPageLink('index', true));
 
                 return;
@@ -132,19 +154,58 @@ class KhipuPaymentValidateModuleFrontController extends ModuleFrontController
                     return;
                 }
 
-                Tools::redirect(
-                    Context::getContext()->link->getPageLink(
-                        'order-confirmation', true, null,
-                        array(
-                            "id_cart" => $cart_id,
-                            "id_module" => Module::getInstanceByName($orders[0]->module)->id,
-                            "id_order" => $orders[0]->id,
-                            "key" => $customer->secure_key
-                        )
-                    )
-                );
+                $this->redirectToConfirmation($orders[0], $customer, $cart_id);
             }
         }
+    }
+
+    /**
+     * Lleva a la confirmación del pedido. Solo para un pedido ya comprobado
+     * del visitante: la dirección lleva la secure_key del cliente.
+     *
+     * @param Order    $order
+     * @param Customer $customer
+     * @param int      $cartId   el de la dirección; si no viene, el del pedido
+     */
+    private function redirectToConfirmation($order, $customer, $cartId)
+    {
+        Tools::redirect(
+            Context::getContext()->link->getPageLink(
+                'order-confirmation', true, null,
+                array(
+                    "id_cart" => $cartId ? (int)$cartId : (int)$order->id_cart,
+                    "id_module" => Module::getInstanceByName($order->module)->id,
+                    "id_order" => $order->id,
+                    "key" => $customer->secure_key
+                )
+            )
+        );
+    }
+
+    /**
+     * Si el pedido ya pasó por un estado pagado, leído de la base y no de la
+     * copia con que empezó la petición: la notificación de Khipu pudo llegar
+     * mientras el comprador volvía.
+     *
+     * @param Order $order
+     * @param int   $canceledState
+     *
+     * @return bool
+     */
+    private function hasBeenPaid($order, $canceledState)
+    {
+        // Recién cancelado acá, o cancelado desde antes: no se muestra como
+        // pagado aunque alguna vez lo haya estado.
+        if ((int)$order->current_state === (int)$canceledState) {
+            return false;
+        }
+
+        Cache::clean('objectmodel_Order_' . (int)$order->id . '_*');
+        $fresh = new Order((int)$order->id);
+
+        return Validate::isLoadedObject($fresh)
+            && (int)$fresh->current_state !== (int)$canceledState
+            && (bool)$fresh->hasBeenPaid();
     }
 
     /**

@@ -134,6 +134,24 @@ class KhipuApi
     }
 
     /**
+     * GET /v3/payments/{id}, con el código HTTP a la vista.
+     *
+     * Quien decide algo con un pago guardado tiene que mirar primero el código:
+     * un 400 trae un JSON con su propio campo `status` (el número 400) que no
+     * es el estado de ningún pago. Ver KhipuEmbeddedRules::paymentLookup().
+     *
+     * @param string $paymentId
+     *
+     * @return array array('status' => int código HTTP (0 sin respuesta), 'data' => array cuerpo)
+     */
+    public function lookupPayment($paymentId)
+    {
+        $response = $this->request('GET', '/payments/' . rawurlencode((string) $paymentId));
+
+        return array('status' => $response['status'], 'data' => $response['data']);
+    }
+
+    /**
      * GET /v3/payments/{id}
      *
      * @param string $paymentId
@@ -142,7 +160,7 @@ class KhipuApi
      */
     public function getPayment($paymentId)
     {
-        $response = $this->request('GET', '/payments/' . rawurlencode((string) $paymentId));
+        $response = $this->lookupPayment($paymentId);
 
         if ($response['status'] < 200 || $response['status'] > 299 || empty($response['data'])) {
             return null;

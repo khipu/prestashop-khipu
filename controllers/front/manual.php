@@ -22,11 +22,6 @@ require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuCheckoutController.php
  */
 class KhipuPaymentManualModuleFrontController extends KhipuCheckoutController
 {
-    protected function getPaymentUrlKey()
-    {
-        return 'transfer_url';
-    }
-
     protected function getMethodId()
     {
         return 'REGULAR_TRANSFER';
