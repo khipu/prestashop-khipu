@@ -4,29 +4,32 @@
  * Reglas de los avisos al comercio, sin PrestaShop.
  * KhipuAlerts las aplica sobre la configuración de la tienda.
  *
- * API key rechazada. La API de Khipu responde 403 con cuerpo
- * vacío cuando la API key falta, es falsa, está revocada o venció (lo emite
- * el gateway; comprobado el 2026-12-18).
+ * API key rechazada. Khipu responde 403 con cuerpo vacío cuando la API key
+ * falta, es falsa, está revocada o venció.
  * Una key vigente nunca recibe 403: un pago o una cuenta ajenos dan 400 con
  * JSON. Un rechazo aislado no marca: se confirma en el momento con una
  * consulta de medios de pago, y solo si esa también es un rechazo queda la
  * marca. Mientras dure, Khipu no se ofrece en el checkout y se vuelve a
- * probar la key: a los 5 minutos y después cada hora (o a los 5 minutos otra
- * vez, si la prueba no tuvo respuesta de Khipu). Vuelve sola cuando una
+ * probar la key: cada 5 minutos durante la primera hora y después cada
+ * hora. Vuelve sola cuando una
  * llamada con esa key recibe 2xx: la prueba del admin o del módulo «Tareas
  * cron», guardar el panel o una notificación de pago.
  *
  * Llave que no calza. Una notificación con forma de Khipu (t de
  * 13 dígitos reciente, s en base64 de 44 caracteres) cuya firma no coincide
- * con la Llave cuenta, como mucho una por minuto, solo si es de un pago real
- * de la tienda: nombra un pedido de Khipu, trae el payment_id guardado en ese
- * pedido y Khipu confirma que ese pago está pagado. Con 3 seguidas se avisa.
+ * con la Llave cuenta solo si es de un pago real de la tienda que sigue sin
+ * registrar: nombra un pedido de Khipu de esa tienda que aún no está pagado,
+ * trae el payment_id guardado en ese pedido y Khipu confirma que ese pago
+ * está pagado. Esa consulta a Khipu se hace como mucho una vez por minuto por
+ * tienda. Con 3 seguidas se avisa.
  * Una firma correcta o guardar el panel lo borran; caduca a los 7 días.
  */
 class KhipuAlertRules
 {
     const RECHECK_FIRST_INTERVAL = 300;
     const RECHECK_INTERVAL = 3600;
+    /** Durante este tiempo desde el rechazo, la key se prueba cada 5 minutos. */
+    const RECHECK_FAST_WINDOW = 3600;
 
     const SIGNATURE_THRESHOLD = 3;
     const SIGNATURE_MIN_INTERVAL = 60;
@@ -37,11 +40,9 @@ class KhipuAlertRules
     const ENTRY_TTL = 2592000;
 
     /**
-     * ¿La respuesta rechaza la API key? 403 con cuerpo vacío (key bien
-     * formada pero inválida) o exactamente «Forbidden» (key mal formada, la
-     * responde Cloudflare; sin distinguir mayúsculas). Otro 403 con cuerpo
-     * puede venir de otra capa y no cuenta. 401 vacío o con JSON. Cualquier
-     * otro código no.
+     * ¿La respuesta rechaza la API key? 403 con cuerpo vacío o exactamente
+     * «Forbidden» (sin distinguir mayúsculas). Otro 403 con cuerpo no cuenta.
+     * 401 vacío o con JSON. Cualquier otro código no.
      *
      * @param int   $code
      * @param mixed $body
@@ -290,14 +291,17 @@ class KhipuAlertRules
     }
 
     /**
-     * La marca con la próxima prueba en una hora (se llama justo antes de
-     * probar, para que dos requests no prueben a la vez).
+     * La marca con la próxima prueba programada (se llama justo antes de
+     * probar, para que dos requests no prueben a la vez): en 5 minutos durante
+     * la primera hora del rechazo, y después en una hora.
      *
      * @return array
      */
     public static function postponeRecheck(array $rejection, $now)
     {
-        $rejection['recheck_at'] = (int) $now + self::RECHECK_INTERVAL;
+        $since = !empty($rejection['ts']) ? (int) $rejection['ts'] : 0;
+        $recent = $since > 0 && ((int) $now - $since) < self::RECHECK_FAST_WINDOW;
+        $rejection['recheck_at'] = (int) $now + ($recent ? self::RECHECK_FIRST_INTERVAL : self::RECHECK_INTERVAL);
 
         return $rejection;
     }
@@ -382,6 +386,21 @@ class KhipuAlertRules
     public static function isStoredPaymentId($notified, $stored)
     {
         return is_string($notified) && is_string($stored) && '' !== $stored && hash_equals($stored, $notified);
+    }
+
+    /**
+     * Condición SQL (sobre la columna `value`, que guarda la hora de la última
+     * consulta) que deja tomar el turno de consultar a Khipu: pasó el intervalo
+     * mínimo, o la hora guardada es del futuro.
+     *
+     * @return string
+     */
+    public static function lookupTurnSql($now)
+    {
+        $now = (int) $now;
+
+        return '(CAST(IFNULL(`value`, \'0\') AS UNSIGNED) <= ' . ($now - self::SIGNATURE_MIN_INTERVAL)
+            . ' OR CAST(IFNULL(`value`, \'0\') AS UNSIGNED) > ' . $now . ')';
     }
 
     /**

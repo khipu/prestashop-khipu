@@ -20,6 +20,16 @@ class KhipuAlertsTest extends TestCase
         return file_get_contents(dirname(__FILE__) . '/../' . $file);
     }
 
+    /** El texto de un método, desde su firma hasta la del siguiente. */
+    private static function method($source, $name)
+    {
+        $start = strpos($source, 'function ' . $name . '(');
+        self::assertNotFalse($start, $name);
+        $next = strpos($source, "\n    /**", $start);
+
+        return false === $next ? substr($source, $start) : substr($source, $start, $next - $start);
+    }
+
     // --- Qué es un rechazo de la API key ------------------------------------
 
     public function testRechazoEs403VacioO401()
@@ -27,7 +37,7 @@ class KhipuAlertsTest extends TestCase
         $this->assertTrue(KhipuAlertRules::isRejection(403, ''));
         $this->assertTrue(KhipuAlertRules::isRejection(403, "  \n"));
         $this->assertTrue(KhipuAlertRules::isRejection('403', null));
-        // Key mal formada ("zzz"): Cloudflare responde 403 «Forbidden».
+        // 403 con el texto «Forbidden» a secas.
         $this->assertTrue(KhipuAlertRules::isRejection(403, 'Forbidden'));
         $this->assertTrue(KhipuAlertRules::isRejection(403, " forbidden\n"));
         $this->assertTrue(KhipuAlertRules::isRejection(403, 'FORBIDDEN'));
@@ -37,8 +47,8 @@ class KhipuAlertsTest extends TestCase
 
     public function testNoSonRechazo()
     {
-        // Otro 403 con cuerpo: otra capa (un firewall), no la API key.
-        $this->assertFalse(KhipuAlertRules::isRejection(403, 'Forbidden by WAF'));
+        // Otro 403 con cuerpo no es un rechazo de la API key.
+        $this->assertFalse(KhipuAlertRules::isRejection(403, 'Forbidden by policy'));
         $this->assertFalse(KhipuAlertRules::isRejection(403, '<html>Forbidden</html>'));
         $this->assertFalse(KhipuAlertRules::isRejection(403, '{"message":"Forbidden"}'));
         $this->assertFalse(KhipuAlertRules::isRejection(401, '<html>'));
@@ -98,15 +108,24 @@ class KhipuAlertsTest extends TestCase
         $this->assertSame(self::NOW + 200, $other['ts']);
     }
 
-    public function testDespuesDeProbarLaSiguienteEsEnUnaHora()
+    public function testLaKeySePruebaCada5MinutosLaPrimeraHoraYDespuesCadaHora()
     {
         list($mark) = KhipuAlertRules::mark(null, 403, 'a', 'fp1', self::NOW);
         $this->assertFalse(KhipuAlertRules::recheckDue($mark, self::NOW + 299));
         $this->assertTrue(KhipuAlertRules::recheckDue($mark, self::NOW + 300));
-        $later = KhipuAlertRules::postponeRecheck($mark, self::NOW + 300);
-        $this->assertSame(self::NOW + 3900, $later['recheck_at']);
-        $this->assertFalse(KhipuAlertRules::recheckDue($later, self::NOW + 3899));
-        $this->assertTrue(KhipuAlertRules::recheckDue($later, self::NOW + 3900));
+        // Dentro de la primera hora del rechazo: la siguiente, en 5 minutos.
+        $soon = KhipuAlertRules::postponeRecheck($mark, self::NOW + 300);
+        $this->assertSame(self::NOW + 600, $soon['recheck_at']);
+        $last = KhipuAlertRules::postponeRecheck($mark, self::NOW + 3599);
+        $this->assertSame(self::NOW + 3599 + 300, $last['recheck_at']);
+        // Pasada la primera hora: cada hora.
+        $later = KhipuAlertRules::postponeRecheck($mark, self::NOW + 3600);
+        $this->assertSame(self::NOW + 7200, $later['recheck_at']);
+        $this->assertFalse(KhipuAlertRules::recheckDue($later, self::NOW + 7199));
+        $this->assertTrue(KhipuAlertRules::recheckDue($later, self::NOW + 7200));
+        // Una marca sin fecha de inicio: cada hora.
+        $noTs = KhipuAlertRules::postponeRecheck(array('fp' => 'fp1'), self::NOW);
+        $this->assertSame(self::NOW + 3600, $noTs['recheck_at']);
         $this->assertFalse(KhipuAlertRules::recheckDue(null, self::NOW));
     }
 
@@ -300,17 +319,15 @@ class KhipuAlertsTest extends TestCase
     {
         $postback = self::src('KhipuPostBack.php');
         $branch = substr($postback, strpos($postback, 'if (!$this->verifySignature('), 900);
-        // Orden: forma de la cabecera, límite de una por minuto, pago real, y recién ahí se cuenta.
+        // Orden: forma de la cabecera, pago real, y recién ahí se cuenta.
         $wellFormed = strpos($branch, 'KhipuAlertRules::isWellFormedSignature(');
-        $canCount = strpos($branch, 'KhipuAlerts::canCountSignatureMismatch()');
         $real = strpos($branch, '$this->isNotificationOfPaidPayment($raw_post)');
         $record = strpos($branch, 'KhipuAlerts::recordSignatureMismatch();');
         $this->assertNotFalse($wellFormed);
-        $this->assertLessThan($canCount, $wellFormed);
-        $this->assertLessThan($real, $canCount);
+        $this->assertLessThan($real, $wellFormed);
         $this->assertLessThan($record, $real);
 
-        $check = substr($postback, strpos($postback, 'private function isNotificationOfPaidPayment('), 1400);
+        $check = self::method($postback, 'isNotificationOfPaidPayment');
         $this->assertStringContainsString("'khipupayment' !== (string)\$orders[0]->module", $check);
         $this->assertStringContainsString('KhipuAlertRules::isStoredPaymentId($notified[\'payment_id\'], $stored)', $check);
         $this->assertStringContainsString('KhipuEmbeddedRules::isPaidPaymentOf(', $check);
@@ -319,12 +336,132 @@ class KhipuAlertsTest extends TestCase
         $this->assertStringNotContainsString('->update(', $check);
     }
 
-    public function testElLimiteDeUnaPorMinutoSeMiraAntesDeConsultar()
+    public function testLaConsultaAKhipuVaAlFinalYConTurno()
     {
-        $alerts = self::src('classes/KhipuAlerts.php');
-        $this->assertStringContainsString('public static function canCountSignatureMismatch()', $alerts);
+        $check = self::method(self::src('KhipuPostBack.php'), 'isNotificationOfPaidPayment');
+        // Primero lo que se resuelve en la tienda; el turno se toma justo
+        // antes de la única llamada a la API.
+        $order = array(
+            'KhipuAlertRules::notifiedPayment($raw_post)',
+            '$this->ordersOfThisShop($notified[\'reference\'])',
+            'KhipuAlertRules::isStoredPaymentId(',
+            '$this->hasPaidState($orders[0])',
+            'if (!KhipuAlerts::claimSignatureLookup()) {',
+            'new KhipuApi(',
+            '$api->getPayment(',
+        );
+        $last = -1;
+        foreach ($order as $step) {
+            $at = strpos($check, $step);
+            $this->assertNotFalse($at, $step);
+            $this->assertGreaterThan($last, $at, $step);
+            $last = $at;
+        }
+        $this->assertSame(1, substr_count($check, 'new KhipuApi('));
+        $this->assertSame(1, substr_count($check, '$api->'));
+        // Ninguna otra parte de la rama de firma inválida llama a la API.
+        $postback = self::src('KhipuPostBack.php');
+        $branch = substr($postback, strpos($postback, 'if (!$this->verifySignature('), 700);
+        $this->assertStringNotContainsString('KhipuApi', $branch);
+    }
+
+    public function testElTurnoSeGuardaAntesDeConsultarYLoTomaUnSoloRequest()
+    {
+        $claim = self::method(self::src('classes/KhipuAlerts.php'), 'claimSignatureLookup');
+        // La hora se escribe con un UPDATE condicionado y decide Affected_Rows().
+        $this->assertStringContainsString("'UPDATE ' . \$table . ' SET `value` = \\'' . (int) \$now", $claim);
+        $this->assertStringContainsString("\$where . ' AND ' . KhipuAlertRules::lookupTurnSql(\$now)", $claim);
+        $this->assertStringContainsString('return (int) $db->Affected_Rows() > 0;', $claim);
+        // No llama a la API ni pasa por la caché de Configuration.
+        $this->assertStringNotContainsString('KhipuApi', $claim);
+        $this->assertStringNotContainsString('Configuration::', $claim);
+        // Un turno por tienda en multitienda.
+        $this->assertStringContainsString("'`id_shop` = ' . (int) \$shop->id", $claim);
+        // La clave se borra al desinstalar.
+        $this->assertStringContainsString('self::SIGNATURE, self::SIGNATURE_LOOKUP);', self::method(self::src('classes/KhipuAlerts.php'), 'configKeys'));
+    }
+
+    public function testElTurnoEsUnoPorMinuto()
+    {
+        $sql = KhipuAlertRules::lookupTurnSql(self::NOW);
+        $this->assertSame(
+            "(CAST(IFNULL(`value`, '0') AS UNSIGNED) <= " . (self::NOW - 60)
+            . " OR CAST(IFNULL(`value`, '0') AS UNSIGNED) > " . self::NOW . ')',
+            $sql
+        );
+        // La misma condición, evaluada: quién tendría el turno según la hora guardada.
+        $turn = function ($stored) {
+            return (int) $stored <= self::NOW - KhipuAlertRules::SIGNATURE_MIN_INTERVAL || (int) $stored > self::NOW;
+        };
+        $this->assertTrue($turn(0));
+        $this->assertTrue($turn(self::NOW - 60));
+        $this->assertFalse($turn(self::NOW - 59));
+        $this->assertFalse($turn(self::NOW));
+        $this->assertTrue($turn(self::NOW + 10));
+        // Una firma que sí se cuenta sigue el mismo intervalo.
         $this->assertNull(KhipuAlertRules::countMismatch(array('count' => 1, 'ts' => self::NOW - 30), self::NOW));
         $this->assertNotNull(KhipuAlertRules::countMismatch(array('count' => 1, 'ts' => self::NOW - 60), self::NOW));
+    }
+
+    public function testSoloCuentaUnPagoQueSigueSinRegistrar()
+    {
+        $check = self::method(self::src('KhipuPostBack.php'), 'isNotificationOfPaidPayment');
+        $this->assertSame(1, preg_match('/if \(\$this->hasPaidState\(\$orders\[0\]\)\) \{\s+return false;/', $check));
+    }
+
+    // --- Cada tienda, con sus pedidos ----------------------------------------
+
+    public function testElPedidoTieneQueSerDeLaTienda()
+    {
+        $this->assertTrue(KhipuEmbeddedRules::isOrderOfShop(2, 2));
+        $this->assertTrue(KhipuEmbeddedRules::isOrderOfShop('2', 2));
+        $this->assertFalse(KhipuEmbeddedRules::isOrderOfShop(1, 2));
+        $this->assertFalse(KhipuEmbeddedRules::isOrderOfShop(2, 1));
+        $this->assertFalse(KhipuEmbeddedRules::isOrderOfShop(0, 0));
+        $this->assertFalse(KhipuEmbeddedRules::isOrderOfShop(null, 1));
+        $this->assertFalse(KhipuEmbeddedRules::isOrderOfShop(1, null));
+    }
+
+    public function testLaNotificacionSoloVeLosPedidosDeSuTienda()
+    {
+        $postback = self::src('KhipuPostBack.php');
+        // La notificación no busca pedidos por referencia de otra forma.
+        $this->assertSame(1, substr_count($postback, 'Order::getByReference($'));
+        $own = self::method($postback, 'ordersOfThisShop');
+        $this->assertStringContainsString('Order::getByReference($reference)', $own);
+        $this->assertStringContainsString('(int)Context::getContext()->shop->id', $own);
+        $this->assertStringContainsString('KhipuEmbeddedRules::isOrderOfShop($order->id_shop, $idShop)', $own);
+
+        $handle = self::method($postback, 'handlePOST');
+        $find = strpos($handle, '$orders = $this->ordersOfThisShop($reference);');
+        $none = strpos($handle, "exit('No order for reference ' . \$reference);");
+        $lock = strpos($handle, 'GET_LOCK');
+        $this->assertNotFalse($find);
+        $this->assertGreaterThan($find, $none);
+        $this->assertGreaterThan($none, $lock);
+        // El controlador de PrestaShop 9 entra por el mismo código.
+        $this->assertStringContainsString('$notify = new KhipuPostback();', self::src('controllers/front/notify.php'));
+    }
+
+    public function testElRetornoLaCancelacionYElEmbebidoSoloTocanPedidosDeLaTiendaVisitada()
+    {
+        $controller = self::src('classes/KhipuCheckoutController.php');
+        $belongs = self::method($controller, 'belongsToVisitor');
+        $this->assertStringContainsString('(int)$customer->id === (int)$order->id_customer', $belongs);
+        $this->assertStringContainsString('KhipuEmbeddedRules::isOrderOfShop($order->id_shop, $context->shop->id)', $belongs);
+
+        // Cada camino del navegador que busca un pedido por referencia pasa por ahí
+        // antes de consultar a Khipu o de tocar el pedido.
+        $validate = self::src('controllers/front/validate.php');
+        $this->assertSame(2, substr_count($validate, 'KhipuCheckoutController::belongsToVisitor('));
+        $this->assertLessThan(strpos($validate, 'cancelOpenOrderOutcome('), strpos($validate, 'KhipuCheckoutController::belongsToVisitor($order, $this->context)'));
+        $this->assertLessThan(strpos($validate, '$this->redirectToConfirmation($orders[0], $customer, $cart_id);'), strpos($validate, 'KhipuCheckoutController::belongsToVisitor($orders[0], $this->context)'));
+        $embedded = self::src('controllers/front/embedded.php');
+        $this->assertLessThan(strpos($embedded, 'new KhipuApi('), strpos($embedded, 'KhipuCheckoutController::belongsToVisitor($order, $this->context)'));
+        $resume = self::method($controller, 'resumeEmbedded');
+        $this->assertLessThan(strpos($resume, 'new KhipuApi('), strpos($resume, 'self::belongsToVisitor($orders[0], $this->context)'));
+        // La búsqueda de pedidos vencidos ya filtra por tienda.
+        $this->assertStringContainsString("AND o.`id_shop` = ' . (int)Context::getContext()->shop->id", self::src('khipupayment.php'));
     }
 
     // --- Un rechazo aislado de la API key no marca ---------------------------
@@ -354,10 +491,10 @@ class KhipuAlertsTest extends TestCase
     {
         $fp = KhipuAlertRules::fingerprint('1', 'k');
         list($mark) = KhipuAlertRules::mark(null, 403, 'GET /x', $fp, self::NOW);
-        $postponed = KhipuAlertRules::postponeRecheck($mark, self::NOW + 300);
-        $this->assertSame(self::NOW + 300 + 3600, $postponed['recheck_at']);
-        $soon = KhipuAlertRules::retrySoon($postponed, self::NOW + 310);
-        $this->assertSame(self::NOW + 310 + 300, $soon['recheck_at']);
+        $postponed = KhipuAlertRules::postponeRecheck($mark, self::NOW + 4000);
+        $this->assertSame(self::NOW + 4000 + 3600, $postponed['recheck_at']);
+        $soon = KhipuAlertRules::retrySoon($postponed, self::NOW + 4010);
+        $this->assertSame(self::NOW + 4010 + 300, $soon['recheck_at']);
         $this->assertSame($mark['ts'], $soon['ts']);
 
         $alerts = self::src('classes/KhipuAlerts.php');

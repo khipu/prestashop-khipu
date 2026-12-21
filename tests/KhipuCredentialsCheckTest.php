@@ -40,7 +40,7 @@ class KhipuCredentialsCheckTest extends TestCase
 
     public function testUnaKeyRechazadaDevuelveElCodigoSinLista()
     {
-        // Así responde Khipu a una key inventada (comprobado el 2026-12-18).
+        // Una key que Khipu no acepta.
         $api = new KhipuApi('KEY', $this->fakeTransport(array('status' => 403, 'body' => 'Forbidden')));
 
         $this->assertSame(array('status' => 403, 'methods' => null), $api->lookupPaymentMethods('12345'));

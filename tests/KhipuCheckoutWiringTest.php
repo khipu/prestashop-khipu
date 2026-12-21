@@ -713,17 +713,23 @@ class KhipuCheckoutWiringTest extends TestCase
         $this->assertStringContainsString("Configuration::updateGlobalValue('KHIPU_METHODS_TABLE', KhipuMethodsTable::encode(\$table));", $script);
     }
 
+    /** Vale igual en PHPUnit 8.5 y en las versiones siguientes. */
+    private function assertMatches($pattern, $subject)
+    {
+        $this->assertSame(1, preg_match($pattern, $subject), 'No calza ' . $pattern);
+    }
+
     public function testLaNotificacionPorControladorNoLaFrenaElMantenimiento()
     {
         $notify = self::file('controllers/front/notify.php');
-        $this->assertMatchesRegularExpression('/protected function displayMaintenancePage\(\)\s*\{\s*\}/', $notify);
-        $this->assertMatchesRegularExpression('/protected function displayRestrictedCountryPage\(\)\s*\{\s*\}/', $notify);
+        $this->assertMatches('/protected function displayMaintenancePage\(\)\s*\{\s*\}/', $notify);
+        $this->assertMatches('/protected function displayRestrictedCountryPage\(\)\s*\{\s*\}/', $notify);
     }
 
     public function testLaActualizacionRespetaLaTablaDelGrupoDeTiendas()
     {
         $script = self::file('upgrade/upgrade-4.5.3.php');
-        $this->assertMatchesRegularExpression(
+        $this->assertMatches(
             "/if \\(!Configuration::hasKey\\('KHIPU_METHODS_TABLE', null, null, \\\$idShop\\)\\s+&& Configuration::hasKey\\('KHIPU_METHODS_TABLE', null, \\\$idGroup, null\\)\\) \\{\\s+continue;/",
             $script
         );
@@ -735,10 +741,10 @@ class KhipuCheckoutWiringTest extends TestCase
         $tpl = self::file('views/templates/hook/info.tpl');
         $label = 'label:has(> img[src*="/khipupayment/views/img/"])';
         $img = 'label > img[src*="/khipupayment/views/img/"]';
-        $this->assertMatchesRegularExpression('/' . preg_quote($label, '/') . ' \{\s+display: flex !important;/', $tpl);
-        $this->assertMatchesRegularExpression('/' . preg_quote($label, '/') . ' > span \{\s+min-width: 0;/', $tpl);
-        $this->assertMatchesRegularExpression('/' . preg_quote($img, '/') . ' \{[^}]*flex: 0 0 auto;[^}]*height: 36px !important;/', $tpl);
-        $this->assertMatchesRegularExpression('/@media \(max-width: 575px\) \{\s+' . preg_quote($img, '/') . ' \{\s+height: 28px !important;/', $tpl);
+        $this->assertMatches('/' . preg_quote($label, '/') . ' \{\s+display: flex !important;/', $tpl);
+        $this->assertMatches('/' . preg_quote($label, '/') . ' > span \{\s+min-width: 0;/', $tpl);
+        $this->assertMatches('/' . preg_quote($img, '/') . ' \{[^}]*flex: 0 0 auto;[^}]*height: 36px !important;/', $tpl);
+        $this->assertMatches('/@media \(max-width: 575px\) \{\s+' . preg_quote($img, '/') . ' \{\s+height: 28px !important;/', $tpl);
         $this->assertStringContainsString('{literal}', $tpl);
         // En el tema classic el radio flota: la fila entera pasa a flex para que el título no baje.
         $this->assertStringContainsString('.payment-option:has(> .custom-radio):has(> label > img[src*="/khipupayment/views/img/"]) {', $tpl);

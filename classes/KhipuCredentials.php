@@ -68,9 +68,8 @@ class KhipuCredentials
      * Qué dijo Khipu de las credenciales recién guardadas, según la
      * consulta de los medios de pago de la cuenta (KhipuApi::lookupPaymentMethods()).
      * - ok: respondió la lista.
-     * - rejected: rechazó la API Key o el ID de cobrador. Con una key
-     *   inventada Khipu responde 403 (comprobado el 2026-12-18); 400, 401 y
-     *   404 se tratan igual porque también son un «esto no corresponde».
+     * - rejected: rechazó la API Key o el ID de cobrador: 400, 401, 403 o
+     *   404.
      * - unreachable: no se pudo saber (sin respuesta, 429, 5xx o una
      *   respuesta sin lista). Las credenciales pueden estar bien.
      * La llave secreta no entra: no se puede validar contra la API.

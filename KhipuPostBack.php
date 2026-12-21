@@ -63,7 +63,6 @@ class KhipuPostback
             // cuenta para el aviso del admin solo si la notificación es de un
             // pago real de la tienda (sondas, basura y cuerpos inventados no cuentan).
             if ('' !== (string)$secret && KhipuAlertRules::isWellFormedSignature($signature, time())
-                && KhipuAlerts::canCountSignatureMismatch()
                 && $this->isNotificationOfPaidPayment($raw_post)
             ) {
                 KhipuAlerts::recordSignatureMismatch();
@@ -88,7 +87,9 @@ class KhipuPostback
         }
 
         $reference = (string)$paymentResponse['transaction_id'];
-        $orders = Order::getByReference($reference);
+        // Cada tienda recibe las notificaciones de sus propios pedidos: la
+        // firma se verificó con la Llave de esta tienda.
+        $orders = $this->ordersOfThisShop($reference);
 
         if (count($orders) == 0) {
             exit('No order for reference ' . $reference);
@@ -161,11 +162,33 @@ class KhipuPostback
     }
 
     /**
+     * Los pedidos con esa referencia que son de la tienda que recibe la
+     * notificación.
+     *
+     * @param string $reference
+     *
+     * @return Order[]
+     */
+    private function ordersOfThisShop($reference)
+    {
+        $idShop = (int)Context::getContext()->shop->id;
+        $own = array();
+        foreach (Order::getByReference($reference) as $order) {
+            if (KhipuEmbeddedRules::isOrderOfShop($order->id_shop, $idShop)) {
+                $own[] = $order;
+            }
+        }
+
+        return $own;
+    }
+
+    /**
      * ¿El cuerpo de una notificación cuya firma no calzó es de un pago real de
-     * la tienda? Tiene que nombrar un pedido de Khipu, traer el payment_id
-     * guardado en ese pedido y Khipu tiene que confirmar, con la API key de la
-     * tienda, que ese pago está pagado. No toca el pedido. Ante cualquier
-     * duda o error, no.
+     * la tienda que sigue sin registrar? Tiene que nombrar un pedido de Khipu
+     * de esta tienda que aún no esté pagado, traer el payment_id guardado en
+     * ese pedido y Khipu tiene que confirmar, con la API key de la tienda, que
+     * ese pago está pagado. La consulta a Khipu va al final y con turno: una
+     * por minuto por tienda. No toca el pedido. Ante cualquier duda o error, no.
      *
      * @param string $raw_post
      *
@@ -178,13 +201,21 @@ class KhipuPostback
             if (null === $notified) {
                 return false;
             }
-            $orders = Order::getByReference($notified['reference']);
+            $orders = $this->ordersOfThisShop($notified['reference']);
             if (1 !== count($orders) || 'khipupayment' !== (string)$orders[0]->module) {
                 return false;
             }
             $module = Module::getInstanceByName('khipupayment');
             $stored = $module ? $module->rememberedPaymentId($orders[0]) : null;
             if (!KhipuAlertRules::isStoredPaymentId($notified['payment_id'], $stored)) {
+                return false;
+            }
+            // Un pedido que ya quedó pagado recibió su notificación con la
+            // firma correcta: la Llave está bien.
+            if ($this->hasPaidState($orders[0])) {
+                return false;
+            }
+            if (!KhipuAlerts::claimSignatureLookup()) {
                 return false;
             }
             $api = new KhipuApi(Configuration::get('KHIPU_API_KEY'));

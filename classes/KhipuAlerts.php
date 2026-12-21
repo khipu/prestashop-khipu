@@ -25,6 +25,7 @@ class KhipuAlerts
     const REJECTED = 'KHIPU_API_KEY_REJECTED';
     const REJECTED_MAIL = 'KHIPU_API_KEY_REJECTED_MAIL';
     const SIGNATURE = 'KHIPU_SIGNATURE_MISMATCH';
+    const SIGNATURE_LOOKUP = 'KHIPU_SIGNATURE_LOOKUP';
 
     /** La llamada en curso es la que confirma un rechazo. */
     private static $confirming = false;
@@ -315,20 +316,41 @@ class KhipuAlerts
     }
 
     /**
-     * Una notificación de un pago real de la tienda llegó con una firma que
-     * no calza con la Llave.
-     */
-    /**
-     * ¿Se podría contar una ahora? No, si ya se contó una hace menos de un
-     * minuto. Se pregunta antes de consultar nada por la notificación.
+     * Toma el turno de consultar a Khipu por una notificación cuya firma no
+     * calzó: uno por minuto por tienda. La hora queda guardada antes de la
+     * consulta, y solo el request cuyo UPDATE cambia la fila tiene el turno.
      *
      * @return bool
      */
-    public static function canCountSignatureMismatch()
+    public static function claimSignatureLookup()
     {
-        return null !== KhipuAlertRules::countMismatch(self::signatureEntry(), time());
+        $db = Db::getInstance();
+        $table = '`' . _DB_PREFIX_ . 'configuration`';
+        $shop = Context::getContext()->shop;
+        $multishop = Shop::isFeatureActive();
+        $where = ' WHERE `name` = \'' . pSQL(self::SIGNATURE_LOOKUP) . '\' AND '
+            . ($multishop ? '`id_shop` = ' . (int) $shop->id : '`id_shop` IS NULL AND `id_shop_group` IS NULL');
+
+        if (!(int) $db->getValue('SELECT COUNT(*) FROM ' . $table . $where, false)) {
+            $db->execute(
+                'INSERT INTO ' . $table . ' (`id_shop_group`, `id_shop`, `name`, `value`, `date_add`, `date_upd`) VALUES ('
+                . ($multishop ? (int) $shop->id_shop_group . ', ' . (int) $shop->id : 'NULL, NULL')
+                . ', \'' . pSQL(self::SIGNATURE_LOOKUP) . '\', \'0\', NOW(), NOW())'
+            );
+        }
+        $now = time();
+        $db->execute(
+            'UPDATE ' . $table . ' SET `value` = \'' . (int) $now . '\', `date_upd` = NOW()'
+            . $where . ' AND ' . KhipuAlertRules::lookupTurnSql($now)
+        );
+
+        return (int) $db->Affected_Rows() > 0;
     }
 
+    /**
+     * Una notificación de un pago real de la tienda llegó con una firma que
+     * no calza con la Llave.
+     */
     public static function recordSignatureMismatch()
     {
         $next = KhipuAlertRules::countMismatch(self::signatureEntry(), time());
@@ -388,6 +410,6 @@ class KhipuAlerts
     /** Claves que se borran al desinstalar. */
     public static function configKeys()
     {
-        return array(self::REJECTED, self::REJECTED_MAIL, self::SIGNATURE);
+        return array(self::REJECTED, self::REJECTED_MAIL, self::SIGNATURE, self::SIGNATURE_LOOKUP);
     }
 }

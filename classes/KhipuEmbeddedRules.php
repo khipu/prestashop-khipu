@@ -169,6 +169,20 @@ class KhipuEmbeddedRules
     }
 
     /**
+     * ¿El pedido es de la tienda que atiende la petición? Cada tienda trabaja
+     * con sus propias credenciales de Khipu y solo con sus pedidos.
+     *
+     * @param mixed $orderShopId   id_shop del pedido
+     * @param mixed $contextShopId id de la tienda del contexto
+     *
+     * @return bool
+     */
+    public static function isOrderOfShop($orderShopId, $contextShopId)
+    {
+        return (int) $orderShopId > 0 && (int) $orderShopId === (int) $contextShopId;
+    }
+
+    /**
      * Token de la URL de cancelación de un pedido: solo quien recibió esa URL
      * (el comprador, desde Khipu) lo conoce.
      *

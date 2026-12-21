@@ -112,13 +112,15 @@ Khipu. Si el pago embebido termina en error (incluido el abandono, cuando Khipu 
   la API Key (por ejemplo, porque venció o se revocó) y una segunda consulta inmediata lo
   confirma, Khipu deja de aparecer en el checkout, el administrador muestra un aviso rojo
   en todas sus páginas y la tienda recibe un correo, una sola vez. Un rechazo aislado no
-  cambia nada. El módulo vuelve a probar la API Key a los 5 minutos y después cada hora
-  (con el módulo «Tareas cron» de PrestaShop o al abrir el administrador), y también al
-  guardar el panel; si Khipu no responde a la prueba, la repite a los 5 minutos. Khipu
+  cambia nada. El módulo vuelve a probar la API Key cada 5 minutos durante la primera
+  hora y después cada hora (con el módulo «Tareas cron» de PrestaShop o al abrir el
+  administrador), y también al guardar el panel; si Khipu no responde a la prueba, la
+  repite a los 5 minutos. Khipu
   vuelve en cuanto la API la acepte o cambies las credenciales. El ajuste «Habilitado» no
   se toca.
 - **Aviso cuando las notificaciones no calzan con la Llave secreta.** Si 3 notificaciones
-  seguidas de pagos de la tienda (pagos que Khipu confirma como pagados) llegan con una
+  seguidas de pagos de la tienda (pagos que Khipu confirma como pagados y cuyo pedido
+  sigue sin registrarse como pagado) llegan con una
   firma que no coincide con la Llave secreta, el administrador muestra un aviso amarillo. Se borra con la siguiente notificación válida o
   al guardar el panel, y caduca a los 7 días.
 - **Respuestas de la notificación con su código HTTP.** Cada notificación rechazada
@@ -130,6 +132,8 @@ Khipu. Si el pago embebido termina en error (incluido el abandono, cuando Khipu 
 - **Multitienda.** Cada tienda con credenciales propias lleva por separado sus avisos
   (API Key rechazada, correo y aviso de Llave secreta) y su tabla de medios, que se arma
   con los ajustes de esa tienda. Las reversas usan la API Key de la tienda del pedido.
+  Cada tienda procesa las notificaciones, los retornos y las cancelaciones de sus
+  propios pedidos.
 - **Cupones de un pedido cancelado sin pago.** Cuando el módulo cancela un pedido que
   quedó en espera y no se pagó (el comprador volvió sin pagar, venció el plazo o no se
   pudo crear el cobro), sus cupones vuelven a quedar disponibles y el carro recuperado

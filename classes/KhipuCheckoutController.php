@@ -75,9 +75,10 @@ abstract class KhipuCheckoutController extends ModuleFrontController
 
     /**
      * Si el pedido es del cliente con sesión abierta (también cuenta el de
-     * invitado, que PrestaShop deja en la sesión al terminar la compra).
+     * invitado, que PrestaShop deja en la sesión al terminar la compra) y de
+     * la tienda que se está visitando.
      *
-     * Lo usan el retorno desde Khipu (validate) y la cancelación del embebido.
+     * Lo usan el retorno desde Khipu (validate), la cancelación y el embebido.
      *
      * @return bool
      */
@@ -85,7 +86,8 @@ abstract class KhipuCheckoutController extends ModuleFrontController
     {
         $customer = $context->customer;
 
-        return Validate::isLoadedObject($customer) && (int)$customer->id === (int)$order->id_customer;
+        return Validate::isLoadedObject($customer) && (int)$customer->id === (int)$order->id_customer
+            && KhipuEmbeddedRules::isOrderOfShop($order->id_shop, $context->shop->id);
     }
 
     /**

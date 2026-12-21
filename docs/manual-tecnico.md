@@ -738,6 +738,7 @@ devuelta y la API de Khipu no permite reconstruirlo.
 | `KHIPU_API_KEY_REJECTED` | JSON de la marca de API Key rechazada: `fp` (huella `sha256(merchantID\|apiKey)`, 16 caracteres), `ts`, `last_ts`, `code`, `endpoint`, `recheck_at`. Global | Sí |
 | `KHIPU_API_KEY_REJECTED_MAIL` | Huella por la que ya salió el correo (`''` si ninguna). Global | Sí |
 | `KHIPU_SIGNATURE_MISMATCH` | JSON `{count, ts}` de notificaciones seguidas con firma que no calza con la Llave. Global | Sí |
+| `KHIPU_SIGNATURE_LOOKUP` | Hora (Unix) de la última consulta a Khipu por una notificación cuya firma no calzó. Por tienda en multitienda | Sí |
 | `PS_OS_KHIPU_OPEN` | Id del estado *Esperando pago Khipu* | **No** |
 
 `getContent()` guarda solo los campos presentes en el POST: los ajustes están repartidos
@@ -823,11 +824,9 @@ las llamadas hechas con la API Key configurada ahora (una respuesta tardía de c
 viejas no marca ni limpia).
 
 - **Qué es un rechazo:** `KhipuAlertRules::isRejection()`: `403` con cuerpo vacío o
-  exactamente `Forbidden` (trim, sin distinguir mayúsculas: es lo que responde Cloudflare a
-  una key mal formada, como `zzz`), o `401` vacío o con JSON. Es lo que responde el gateway de Khipu a una key falsa, revocada o
-  vencida (verificado en vivo el 2026-12-18 con una key inventada: `GET
-  /merchants/{id}/paymentMethods` → 403 vacío). Otro 403 con cuerpo, un 5xx o un timeout no
-  marcan nada.
+  exactamente `Forbidden` (trim, sin distinguir mayúsculas), o `401` vacío o con JSON. Es lo
+  que responde Khipu a una key falsa, revocada o vencida. Otro 403 con cuerpo, un 5xx o un
+  timeout no marcan nada.
 - **La marca:** se guarda en `KHIPU_API_KEY_REJECTED` con la huella de las credenciales.
   Mientras dure:
   - `hookPaymentOptions()` devuelve `[]` (antes incluso de `cancelExpiredOrders()`);
@@ -845,8 +844,9 @@ viejas no marca ni limpia).
   el momento con una consulta de medios de pago (`confirmRejection()`). Solo si esa también
   es un rechazo se marca; si no, queda una línea en el log y Khipu se sigue ofreciendo. Con
   la marca ya puesta, otro rechazo no vuelve a confirmar.
-- **Reprueba:** `KhipuAlerts::recheckApiKey()` hace una sola consulta de medios, la primera
-  a los 5 min y después cada hora (`recheck_at`; un rechazo repetido no la posterga). Si la
+- **Reprueba:** `KhipuAlerts::recheckApiKey()` hace una sola consulta de medios: cada 5 min
+  durante la primera hora del rechazo (`KhipuAlertRules::RECHECK_FAST_WINDOW`) y después
+  cada hora (`recheck_at`; un rechazo repetido no la posterga). Si la
   consulta no trae un rechazo ni un 2xx (sin respuesta, 5xx, 429), la siguiente es a los
   5 min (`KhipuAlertRules::retrySoon()`). La disparan:
   - `hookActionCronJob()`, del módulo «Tareas cron» (`cronjobs`), con `getCronFrequency()`
@@ -863,10 +863,13 @@ viejas no marca ni limpia).
 cuenta solo si hay Llave configurada y tiene forma de Khipu
 (`KhipuAlertRules::isWellFormedSignature()`: `t` de 13 dígitos entre −7 días y +5 min, `s` en
 base64 de 44 caracteres) y la notificación es de un pago real de la tienda
-(`isNotificationOfPaidPayment()`): el cuerpo nombra un pedido del módulo, trae el
-`payment_id` guardado en ese pedido (comparado con `hash_equals()`) y Khipu, consultado con
-la API Key de la tienda, dice que ese pago está pagado. Cuenta como mucho una por minuto, y
-ese límite se revisa antes de consultar a Khipu. Con 3 seguidas,
+(`isNotificationOfPaidPayment()`) que sigue sin registrar: el cuerpo nombra un pedido del
+módulo, de la tienda que recibe la notificación y que aún no pasó por un estado pagado, trae
+el `payment_id` guardado en ese pedido (comparado con `hash_equals()`) y Khipu, consultado
+con la API Key de la tienda, dice que ese pago está pagado. La consulta a Khipu va al final y
+con turno: `KhipuAlerts::claimSignatureLookup()` guarda la hora en `KHIPU_SIGNATURE_LOOKUP`
+con un `UPDATE` condicionado antes de llamar a la API, y solo el request que cambia la fila
+consulta; es una consulta por minuto por tienda como máximo. Con 3 seguidas,
 `hookDisplayAdminAfterHeader()` muestra el aviso amarillo. Lo borran una firma válida o
 guardar el panel; caduca a los 7 días. La respuesta es 401.
 
@@ -1006,7 +1009,7 @@ instale ahí corre también en PHP 8.
 - `KhipuRefundServiceTest` — interpretación de respuestas con transporte inyectado
 - `KhipuApiTest` — medios de pago y creación del pago, también con transporte inyectado
 - `KhipuMethodsTest` — etiquetas, título compuesto, selección, disponibilidad, medios que se abren en Khipu Web, medio obligatorio y rangos por monto en soles (LigoPay y transferencia normal)
-- `KhipuAlertsTest` — API Key rechazada (qué es rechazo, huella, marca, confirmación antes de marcar, reprueba a los 5 min y cada hora), firmas que no calzan (forma, pago real de la tienda, una por minuto, umbral 3, caducidad), correo, línea de estado HTTP, observador de `KhipuApi` y cableado en el módulo y la notificación
+- `KhipuAlertsTest` — API Key rechazada (qué es rechazo, huella, marca, confirmación antes de marcar, reprueba cada 5 min la primera hora y después cada hora), firmas que no calzan (forma, pago real de la tienda sin registrar, turno de una consulta por minuto, umbral 3, caducidad), correo, línea de estado HTTP, observador de `KhipuApi` y cableado en el módulo y la notificación
 - `KhipuIconsTest` — ícono por medio y país según la moneda (CLP, PEN, ARS, otra → Chile), ícono anterior de la simplificada en PE/AR, que cada archivo exista y que los SVG no tengan scripts ni referencias externas
 - `KhipuMethodsTableTest` — tabla de medios: leer y guardar, primera conexión, medio nuevo, desaparece y vuelve, ediciones del panel (activo, nombre, descripción, modo), lo que ve el checkout
 - `KhipuMethodsMigrationTest` — migración a la tabla: mismo texto, descripción y modo que la 4.5.2, mismos medios ofrecidos y el script `upgrade-4.5.3.php`
