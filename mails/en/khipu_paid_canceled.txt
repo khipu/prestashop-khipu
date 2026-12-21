@@ -1,0 +1,9 @@
+[{shop_name}] A canceled order received a Khipu payment
+
+Khipu reported that payment {payment_id} was paid ({amount}), but order {order_reference} was already canceled.
+
+The module did not change the order: it was not invoiced, its status did not change and stock was not touched. A private note with the same details was added to the order.
+
+What to do: look it up in Orders by reference {order_reference} and review the case. Either deliver what was paid with a new order or refund the buyer.
+
+This email is sent by your store's Khipu module, once per payment.

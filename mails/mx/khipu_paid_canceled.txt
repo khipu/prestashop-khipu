@@ -1,0 +1,9 @@
+[{shop_name}] Un pedido cancelado recibió un pago de Khipu
+
+Khipu informó que el cobro {payment_id} se pagó ({amount}), pero el pedido {order_reference} ya estaba cancelado.
+
+El módulo no cambió el pedido: no se facturó, no cambió de estado y el stock no se tocó. Quedó una nota privada en el pedido con el mismo detalle.
+
+Qué hacer: búscalo en Pedidos con la referencia {order_reference} y revisa el caso. Entrega lo pagado con un pedido nuevo o devuelve el dinero al comprador.
+
+Este correo lo envía el módulo de Khipu de tu tienda, una sola vez por cobro.

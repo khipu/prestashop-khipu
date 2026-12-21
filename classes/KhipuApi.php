@@ -32,6 +32,23 @@ class KhipuApi
     private $transport;
 
     /**
+     * Quien recibe cada respuesta de la API (KhipuAlerts marca la
+     * API key cuando Khipu la rechaza en cualquier llamada). Lo registra el
+     * módulo; sin registrar no se llama a nada.
+     *
+     * @var callable|null
+     */
+    private static $observer = null;
+
+    /**
+     * @param callable|null $observer function ($apiKey, $method, $path, $status, $body)
+     */
+    public static function setObserver($observer)
+    {
+        self::$observer = is_callable($observer) ? $observer : null;
+    }
+
+    /**
      * @param string        $apiKey
      * @param callable|null $transport callable($method, $url, array $headers, $body);
      *                                 si es null se usa cURL
@@ -59,6 +76,29 @@ class KhipuApi
     public static function amountPrecision($isoCode)
     {
         return ('CLP' === (string) $isoCode) ? 0 : 2;
+    }
+
+    /** Largos máximos de `subject` y `body` en POST /v3/payments (OpenAPI de la API v3). */
+    const SUBJECT_MAX = 255;
+    const BODY_MAX = 5120;
+
+    /**
+     * El texto recortado a $max caracteres (UTF-8, sin depender de mbstring).
+     * Con UTF-8 inválido se corta por bytes.
+     *
+     * @param mixed $text
+     * @param int   $max
+     *
+     * @return string
+     */
+    public static function limitText($text, $max)
+    {
+        $text = (string) $text;
+        if (preg_match('/^.{0,' . (int) $max . '}/su', $text, $m)) {
+            return $m[0];
+        }
+
+        return substr($text, 0, (int) $max);
     }
 
     /**
@@ -119,6 +159,28 @@ class KhipuApi
         }
 
         return $response['data']['paymentMethods'];
+    }
+
+    /**
+     * GET /v3/merchants/{id}/paymentMethods con el código HTTP, para
+     * verificar las credenciales al guardar el panel: getPaymentMethods()
+     * devuelve null tanto si Khipu rechazó la key como si no respondió, y
+     * ahí hay que distinguirlo (ver KhipuCredentials::verificationResult()).
+     *
+     * @param string $merchantId
+     *
+     * @return array array('status' => int código HTTP (0 sin respuesta),
+     *                     'methods' => array|null la lista, o null si no vino)
+     */
+    public function lookupPaymentMethods($merchantId)
+    {
+        $response = $this->request('GET', '/merchants/' . rawurlencode((string) $merchantId) . '/paymentMethods');
+
+        $methods = ($response['ok'] && isset($response['data']['paymentMethods']) && is_array($response['data']['paymentMethods']))
+            ? $response['data']['paymentMethods']
+            : null;
+
+        return array('status' => $response['status'], 'methods' => $methods);
     }
 
     /**
@@ -197,7 +259,17 @@ class KhipuApi
         $raw = KhipuHttp::request($this->transport, $this->apiKey, $method, $path, $payload);
 
         $status = isset($raw['status']) ? (int) $raw['status'] : 0;
-        $decoded = json_decode(isset($raw['body']) ? (string) $raw['body'] : '', true);
+        $body = isset($raw['body']) ? (string) $raw['body'] : '';
+        $decoded = json_decode($body, true);
+
+        if (null !== self::$observer) {
+            // Un aviso que falla no puede romper la llamada que lo originó.
+            try {
+                call_user_func(self::$observer, $this->apiKey, $method, $path, $status, $body);
+            } catch (Exception $e) {
+            } catch (Throwable $e) {
+            }
+        }
 
         return array(
             'ok' => (200 === $status && is_array($decoded)),

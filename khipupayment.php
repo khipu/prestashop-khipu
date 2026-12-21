@@ -23,10 +23,13 @@ if (!defined('_PS_VERSION_')) {
 }
 
 require_once dirname(__FILE__) . '/classes/KhipuVersion.php';
+require_once dirname(__FILE__) . '/classes/KhipuCompat.php';
 require_once dirname(__FILE__) . '/classes/KhipuApi.php';
 require_once dirname(__FILE__) . '/classes/KhipuMethods.php';
+require_once dirname(__FILE__) . '/classes/KhipuMethodsTable.php';
 require_once dirname(__FILE__) . '/classes/KhipuCredentials.php';
 require_once dirname(__FILE__) . '/classes/KhipuEmbeddedRules.php';
+require_once dirname(__FILE__) . '/classes/KhipuAlerts.php';
 require_once dirname(__FILE__) . '/classes/KhipuRefundRules.php';
 require_once dirname(__FILE__) . '/classes/KhipuRefundService.php';
 require_once dirname(__FILE__) . '/classes/KhipuRefund.php';
@@ -43,6 +46,7 @@ class KhipuPayment extends PaymentModule
     public $owner;
     public $address;
     public $extra_mail_vars;
+    public $is_eu_compatible;
 
     // Declaradas, no dinámicas: PHP 8.2 deprecó crear propiedades al vuelo y
     // PrestaShop 8.1 corre sobre 8.2. Cada `$this->apiKey = …` del constructor
@@ -69,7 +73,7 @@ class KhipuPayment extends PaymentModule
         $this->apiVersion = self::API_VERSION;
         $this->ps_versions_compliancy = array('min' => '1.7', 'max' => _PS_VERSION_);
         $this->author = 'Khipu SpA';
-        $this->controllers = array('validate');
+        $this->controllers = array('validate', 'notify');
         $this->is_eu_compatible = 1;
 
         $this->currencies = true;
@@ -88,6 +92,21 @@ class KhipuPayment extends PaymentModule
         $this->apiKey = Configuration::get('KHIPU_API_KEY');
         $this->secretCode = Configuration::get('KHIPU_SECRETCODE');
         $this->minutesTimeout = (Configuration::get('KHIPU_MINUTES_TIMEOUT') ? Configuration::get('KHIPU_MINUTES_TIMEOUT') : 360);
+
+        // Cada llamada a la API pasa por KhipuAlerts, que marca la
+        // API key si Khipu la rechaza y limpia la marca si vuelve a aceptarla.
+        KhipuAlerts::register();
+    }
+
+    /**
+     * Hooks que agregó la 4.5.3 (avisos al comercio). También los registra
+     * upgrade-4.5.3.php.
+     *
+     * @return array
+     */
+    public static function alertHooks()
+    {
+        return array('displayAdminAfterHeader', 'displayDashboardTop', 'displayBackOfficeHeader', 'actionCronJob');
     }
 
     public function install()
@@ -97,6 +116,7 @@ class KhipuPayment extends PaymentModule
             || !$this->registerHook('paymentReturn')
             || !$this->registerHook('displayAdminOrder')
             || !$this->registerHook('displayAdminOrderMainBottom')
+            || !$this->registerHook(self::alertHooks())
         ) {
             return false;
         }
@@ -105,16 +125,14 @@ class KhipuPayment extends PaymentModule
             return false;
         }
 
+        Configuration::updateGlobalValue('KHIPU_CANCEL_TOKEN_SINCE', time());
+
         // Por defecto la reversa se refleja en la contabilidad.
         Configuration::updateValue('KHIPU_REFUND_ORDER_STATE', 'refund');
 
-        // Ajustes del checkout. KHIPU_ENABLED_METHODS no se fija: ausente
-        // significa "todos los medios revisados". KHIPU_REVIEWED_METHODS
-        // tampoco: se llena con los medios de la cuenta la primera vez que se
-        // consultan (ver getReviewedMethodIds()).
-        Configuration::updateValue('KHIPU_TITLE', 'Khipu');
-        Configuration::updateValue('KHIPU_DESCRIPTION', 'Paga con tu banco');
-        Configuration::updateValue('KHIPU_EMBEDDED', '1');
+        // Los ajustes del checkout (KHIPU_METHODS_TABLE) no se fijan: la tabla
+        // se arma con todos los medios activos la primera vez que se consulta
+        // la cuenta (ver getMethodsTable()).
 
         $this->addOrderStates();
 
@@ -192,12 +210,21 @@ class KhipuPayment extends PaymentModule
                 && Configuration::deleteByName('KHIPU_EMBEDDED')
                 && Configuration::deleteByName('KHIPU_ENABLED_METHODS')
                 && Configuration::deleteByName('KHIPU_REVIEWED_METHODS')
+                && Configuration::deleteByName('KHIPU_METHODS_TABLE')
                 && Configuration::deleteByName('KHIPU_UNKNOWN_REF_LOGGED_AT')
                 && Configuration::deleteByName('KHIPU_EXPIRY_PAUSED_UNTIL')
+                && Configuration::deleteByName('KHIPU_CANCEL_TOKEN_SINCE')
+                && Configuration::deleteByName(KhipuAlerts::REJECTED)
+                && Configuration::deleteByName(KhipuAlerts::REJECTED_MAIL)
+                && Configuration::deleteByName(KhipuAlerts::SIGNATURE)
                 && $this->unregisterHook('paymentOptions')
                 && $this->unregisterHook('paymentReturn')
                 && $this->unregisterHook('displayAdminOrder')
                 && $this->unregisterHook('displayAdminOrderMainBottom');
+            foreach (self::alertHooks() as $hook) {
+                // Un hook que la tienda no tiene (versión vieja) no es un error.
+                $this->unregisterHook($hook);
+            }
 
             // Los nonces son una fila por empleado y no tienen nombre fijo.
             Db::getInstance()->execute(
@@ -443,7 +470,7 @@ class KhipuPayment extends PaymentModule
         $nonce = (string) Configuration::get($name);
 
         if ('' === $nonce) {
-            $nonce = md5(uniqid((string) rand(), true));
+            $nonce = bin2hex(random_bytes(16));
             Configuration::updateValue($name, $nonce);
         }
 
@@ -510,7 +537,7 @@ class KhipuPayment extends PaymentModule
             // también en esta rama, o Smarty se encuentra la variable sin definir.
             $this->context->smarty->assign(array(
                 'khipu_wallet' => $wallet,
-                'khipu_notice' => $this->pullRefundNotice(),
+                'khipu_notice' => $this->pullRefundNotice((int) $order->id),
                 'khipu_cls' => self::adminOrderClasses(),
             ));
 
@@ -525,17 +552,17 @@ class KhipuPayment extends PaymentModule
             $history[] = array(
                 'date_add' => $row['date_add'],
                 'type' => ($row['type'] === KhipuRefundRules::TYPE_FULL) ? $this->l('Total') : $this->l('Parcial'),
-                'refunded_amount' => Tools::displayPrice((float) $row['refunded_amount'], $currency),
-                'remaining' => Tools::displayPrice((float) $row['remaining'], $currency),
+                'refunded_amount' => KhipuCompat::displayPrice((float) $row['refunded_amount'], $currency),
+                'remaining' => KhipuCompat::displayPrice((float) $row['remaining'], $currency),
             );
         }
 
         $this->context->smarty->assign(array(
             'khipu_wallet' => $wallet,
             'khipu_wallet_balance_display' => (null === $wallet['balance'])
-                ? '' : Tools::displayPrice((float) $wallet['balance'], $currency),
+                ? '' : KhipuCompat::displayPrice((float) $wallet['balance'], $currency),
             'khipu_remaining' => $remaining,
-            'khipu_remaining_display' => Tools::displayPrice($remaining, $currency),
+            'khipu_remaining_display' => KhipuCompat::displayPrice($remaining, $currency),
             // Para el texto del diálogo de confirmación, donde el monto lo
             // escribe el operador y hay que darle formato en el navegador.
             'khipu_currency_sign' => $currency->sign,
@@ -544,7 +571,7 @@ class KhipuPayment extends PaymentModule
             'khipu_history' => $history,
             'khipu_id_order' => (int) $order->id,
             'khipu_action_url' => $this->context->link->getAdminLink('AdminKhipuRefund'),
-            'khipu_notice' => $this->pullRefundNotice(),
+            'khipu_notice' => $this->pullRefundNotice((int) $order->id),
             'khipu_nonce' => $this->getRefundNonce(),
         ));
 
@@ -559,7 +586,7 @@ class KhipuPayment extends PaymentModule
      *
      * @return array|false array('status' => 'success'|'error', 'text' => string, 'recharge_url' => string)
      */
-    private function pullRefundNotice()
+    private function pullRefundNotice($idOrder)
     {
         $raw = $this->context->cookie->__isset('khipu_refund_notice')
             ? (string) $this->context->cookie->__get('khipu_refund_notice')
@@ -569,10 +596,16 @@ class KhipuPayment extends PaymentModule
             return false;
         }
 
+        $notice = json_decode($raw, true);
+
+        // El aviso es del pedido que lo originó: en la ficha de otro pedido
+        // no se muestra ni se consume.
+        if (is_array($notice) && isset($notice['id_order']) && (int) $notice['id_order'] !== (int) $idOrder) {
+            return false;
+        }
+
         $this->context->cookie->__set('khipu_refund_notice', '');
         $this->context->cookie->write();
-
-        $notice = json_decode($raw, true);
 
         return is_array($notice) ? $notice : false;
     }
@@ -587,14 +620,22 @@ class KhipuPayment extends PaymentModule
             $order = $params['order'];
             $orderStatus = $order->getCurrentState();
 
-            if ($orderStatus == Configuration::get('PS_OS_PAYMENT') || $orderStatus == Configuration::get('PS_OS_KHIPU_OPEN')) {
+            // «Pagado» incluye los estados posteriores al pago (en preparación,
+            // enviado, entregado). Con el pedido todavía en espera no se
+            // afirma que el pago se procesó.
+            $status = KhipuEmbeddedRules::confirmationStatus(
+                $orderStatus == Configuration::get('PS_OS_PAYMENT') || $order->hasBeenPaid(),
+                $orderStatus == Configuration::get('PS_OS_KHIPU_OPEN')
+            );
+
+            if ('failed' !== $status) {
                 $cartContent = array();
                 $products = $order->getProducts();
                 foreach ($products as $product) {
                     $cartContent[] = array(
                         'name' => $product['product_name'],
                         'quantity' => $product['product_quantity'],
-                        'price' => Tools::displayPrice($product['product_price'], (int) $order->id_currency),
+                        'price' => KhipuCompat::displayPrice($product['product_price'], (int) $order->id_currency),
                     );
                 }
 
@@ -605,9 +646,9 @@ class KhipuPayment extends PaymentModule
                 );
 
                 $this->context->smarty->assign(array(
-                    'status' => 'ok',
+                    'status' => $status,
                     'id_order' => $order->reference,
-                    'total_to_pay' => Tools::displayPrice($order->total_paid, (int) $order->id_currency),
+                    'total_to_pay' => KhipuCompat::displayPrice($order->total_paid, (int) $order->id_currency),
                     'cart_content' => $cartContent,
                     'customer_data' => $customerData,
                 ));
@@ -672,9 +713,138 @@ class KhipuPayment extends PaymentModule
         $this->context->cookie->id_cart = (int) $duplication['cart']->id;
         $this->context->cart = $duplication['cart'];
         CartRule::autoAddToCart($this->context);
+        $this->reapplyCartRulesOf($order, $duplication['cart']);
         $this->context->cookie->write();
 
         return true;
+    }
+
+    /**
+     * Devuelve los cupones de un pedido en espera que el módulo acaba de
+     * cancelar sin pago: el pedido los había descontado al crearse, y un
+     * pedido cancelado los sigue contando como usados.
+     *
+     * Solo la llama cancelOpenOrderOutcome(), así que no toca los pedidos que
+     * cancela el comercio ni los de otros medios de pago. Un cupón de uso
+     * parcial por monto no se devuelve: al crear el pedido pudo generar otro
+     * cupón por el saldo.
+     *
+     * Nunca rompe la cancelación: un fallo queda en el log.
+     */
+    private function releaseCartRulesOf(Order $order)
+    {
+        try {
+            $db = Db::getInstance();
+            $softDelete = $this->orderCartRulesHaveDeletedFlag();
+            $rows = $db->executeS(
+                'SELECT `id_order_cart_rule`, `id_cart_rule`, `name` FROM `' . _DB_PREFIX_ . 'order_cart_rule`'
+                . ' WHERE `id_order` = ' . (int) $order->id . ($softDelete ? ' AND `deleted` = 0' : ''),
+                true,
+                false
+            );
+            $released = array();
+
+            foreach (is_array($rows) ? $rows : array() as $row) {
+                $idRule = (int) $row['id_cart_rule'];
+                $rule = new CartRule($idRule);
+                if (!Validate::isLoadedObject($rule)
+                    || !KhipuEmbeddedRules::couponCanBeReleased($rule->partial_use, $rule->reduction_amount)) {
+                    continue;
+                }
+                // Una unidad por cupón, igual que al crear el pedido.
+                if (!isset($released[$idRule])) {
+                    $db->execute(
+                        'UPDATE `' . _DB_PREFIX_ . 'cart_rule` SET `quantity` = `quantity` + 1'
+                        . ' WHERE `id_cart_rule` = ' . $idRule
+                    );
+                    // El UPDATE directo es atómico, pero la caché de objetos
+                    // seguiría entregando la cantidad anterior en esta petición.
+                    Cache::clean('objectmodel_CartRule_' . $idRule . '_*');
+                    $released[$idRule] = (string) $row['name'];
+                }
+                // Así deja de contar para el límite por cliente. El descuento
+                // sigue en los totales del pedido y queda en la nota.
+                if ($softDelete) {
+                    $db->execute(
+                        'UPDATE `' . _DB_PREFIX_ . 'order_cart_rule` SET `deleted` = 1'
+                        . ' WHERE `id_order_cart_rule` = ' . (int) $row['id_order_cart_rule']
+                    );
+                }
+            }
+
+            if ($released) {
+                CartRule::cleanCache();
+                $this->addPrivateNote($order, KhipuEmbeddedRules::couponsReleasedNote(array_values($released)));
+            }
+        } catch (Exception $e) {
+            $this->logCouponFailure($order, $e);
+        } catch (Throwable $e) {
+            $this->logCouponFailure($order, $e);
+        }
+    }
+
+    /**
+     * Vuelve a poner en el carro rehecho los cupones que tenía el pedido.
+     * Cart::duplicate() no los copia. Cada uno pasa por la validación del
+     * core, así que uno vencido, agotado o ya usado no entra.
+     */
+    private function reapplyCartRulesOf(Order $order, Cart $cart)
+    {
+        try {
+            $rows = Db::getInstance()->executeS(
+                'SELECT DISTINCT `id_cart_rule` FROM `' . _DB_PREFIX_ . 'order_cart_rule`'
+                . ' WHERE `id_order` = ' . (int) $order->id,
+                true,
+                false
+            );
+            CartRule::cleanCache();
+
+            foreach (is_array($rows) ? $rows : array() as $row) {
+                Cache::clean('objectmodel_CartRule_' . (int) $row['id_cart_rule'] . '_*');
+                $rule = new CartRule((int) $row['id_cart_rule']);
+                if (!Validate::isLoadedObject($rule)) {
+                    continue;
+                }
+                $valid = $rule->checkValidity($this->context, false, false);
+                if (false === $valid || is_string($valid)) {
+                    continue;
+                }
+                $cart->addCartRule((int) $rule->id);
+            }
+        } catch (Exception $e) {
+            $this->logCouponFailure($order, $e);
+        } catch (Throwable $e) {
+            $this->logCouponFailure($order, $e);
+        }
+    }
+
+    /** @return bool si order_cart_rule tiene la columna `deleted` (PrestaShop 1.7.7 y posteriores) */
+    private function orderCartRulesHaveDeletedFlag()
+    {
+        static $has = null;
+        if (null === $has) {
+            $has = (bool) Db::getInstance()->executeS(
+                'SHOW COLUMNS FROM `' . _DB_PREFIX_ . 'order_cart_rule` LIKE \'deleted\'',
+                true,
+                false
+            );
+        }
+
+        return $has;
+    }
+
+    /** @param Exception|Throwable $e */
+    private function logCouponFailure(Order $order, $e)
+    {
+        try {
+            PrestaShopLogger::addLog(
+                'Khipu: no se pudieron devolver los cupones del pedido ' . $order->reference
+                    . ' (' . get_class($e) . ': ' . $e->getMessage() . ').',
+                2, null, 'Order', (int) $order->id, true
+            );
+        } catch (Exception $logError) {
+        } catch (Throwable $logError) {
+        }
     }
 
     public function hookPaymentOptions($params)
@@ -682,7 +852,13 @@ class KhipuPayment extends PaymentModule
         if (!$this->active) {
             return array();
         }
-        $this->cancelExpiredOrders();
+        // Con la API key rechazada no se ofrece Khipu (el comprador
+        // vería «no se pudo crear el pago») ni se llama a la API en cada visita.
+        // «Habilitado» no se toca; vuelve sola cuando la API acepte la key.
+        if (KhipuAlerts::isApiKeyRejected()) {
+            return array();
+        }
+        $this->cancelExpiredOrders(self::EXPIRED_CHECKOUT_BATCH);
         // El carro viene en los parámetros del hook; el del contexto es el
         // respaldo. Sin carro (quien llame al hook fuera del checkout) no hay
         // nada que dividir, y pasarle null a cartSplitsIntoSeveralOrders() era
@@ -697,23 +873,26 @@ class KhipuPayment extends PaymentModule
         // El monto, en soles, saca a LigoPay sobre su tope y a la transferencia
         // normal bajo el corte (ver KhipuMethods::LIGOPAY_MAX_PEN).
         $methodIds = ($cart instanceof Cart) ? $this->getCheckoutMethodIds($cart) : $this->getVisibleMethodIds();
+        // El ícono de cada fila depende del país, que sale de la moneda del carro.
+        $currencyIso = $this->checkoutCurrencyIso($cart);
         foreach ($methodIds as $methodId) {
-            $payment_options[] = $this->getPaymentOptionFor($methodId);
+            $payment_options[] = $this->getPaymentOptionFor($methodId, $currencyIso);
         }
 
         return $payment_options;
     }
 
     /**
-     * Fila del checkout para un medio: «{Título} - {Medio}», con la descripción
-     * configurada. LigoPay y el QR (Nave) van sin logo: no hay imagen propia
-     * para ellos.
+     * Fila del checkout para un medio, con el texto y la descripción de su
+     * fila en la tabla de medios y el ícono del medio para el país de la moneda
+     * (KhipuMethods::icon()).
      *
-     * @param string $methodId
+     * @param string      $methodId
+     * @param string|null $currencyIso moneda del carro; null = la del contexto
      *
      * @return PaymentOption
      */
-    public function getPaymentOptionFor($methodId)
+    public function getPaymentOptionFor($methodId, $currencyIso = null)
     {
         $controllers = array(
             'REGULAR_TRANSFER' => 'manual',
@@ -721,22 +900,20 @@ class KhipuPayment extends PaymentModule
             'LIGOPAY' => 'ligopay',
             'NAVE' => 'nave',
         );
-        $logos = array(
-            'REGULAR_TRANSFER' => 'khipu-transferencia-normal.png',
-            'SIMPLIFIED_TRANSFER' => 'khipu-transferencia-simplificada.png',
-        );
 
-        $this->context->smarty->assign('khipu_description', $this->getDescription());
+        $table = $this->getMethodsTable($this->getAccountMethods());
+        $this->context->smarty->assign('khipu_description', KhipuMethodsTable::description($table, $methodId));
 
         $option = new PaymentOption();
-        $option->setCallToActionText(KhipuMethods::composeTitle($this->getTitle(), $methodId))
+        $option->setCallToActionText(KhipuMethodsTable::title($table, $methodId))
             ->setAction($this->context->link->getModuleLink($this->name, $controllers[$methodId], array(), true))
             ->setAdditionalInformation(
                 $this->context->smarty->fetch('module:khipupayment/views/templates/hook/info.tpl')
             );
 
-        if (isset($logos[$methodId])) {
-            $option->setLogo(Media::getMediaPath(_PS_MODULE_DIR_ . $this->name . '/views/img/' . $logos[$methodId]));
+        $icon = KhipuMethods::icon($methodId, null !== $currencyIso ? $currencyIso : $this->checkoutCurrencyIso(null));
+        if (null !== $icon) {
+            $option->setLogo(Media::getMediaPath(_PS_MODULE_DIR_ . $this->name . '/views/img/' . $icon));
         }
 
         return $option;
@@ -763,6 +940,27 @@ class KhipuPayment extends PaymentModule
      *
      * @return array|null
      */
+    /**
+     * Moneda (ISO) del carro; sin carro, la del contexto; si no, la de la tienda.
+     *
+     * @param Cart|null $cart
+     *
+     * @return string
+     */
+    private function checkoutCurrencyIso($cart)
+    {
+        $idCurrency = ($cart instanceof Cart && $cart->id_currency) ? (int) $cart->id_currency : 0;
+        if (!$idCurrency && isset($this->context->currency) && $this->context->currency instanceof Currency) {
+            $idCurrency = (int) $this->context->currency->id;
+        }
+        if (!$idCurrency) {
+            $idCurrency = (int) Configuration::get('PS_CURRENCY_DEFAULT');
+        }
+        $currency = new Currency($idCurrency);
+
+        return Validate::isLoadedObject($currency) ? (string) $currency->iso_code : '';
+    }
+
     public function getAccountMethods()
     {
         // Sin credenciales no hay nada que preguntar. Antes la llamada salía
@@ -787,6 +985,12 @@ class KhipuPayment extends PaymentModule
             $lastGood = $stale['value'];
         }
 
+        // Con la API key rechazada no se pregunta (la respuesta ya se
+        // sabe); la vuelve a probar KhipuAlerts::recheckApiKey().
+        if (KhipuAlerts::isApiKeyRejected()) {
+            return $lastGood;
+        }
+
         $api = new KhipuApi($this->apiKey);
         $methods = $api->getPaymentMethods($this->merchantID);
 
@@ -803,91 +1007,140 @@ class KhipuPayment extends PaymentModule
     }
 
     /**
-     * Título de la fila del checkout; en blanco o sin guardar cae a "Khipu".
+     * Consulta a Khipu con las credenciales vigentes, sin caché, para
+     * decirle al comercio si las aceptó. Se llama al guardar solo si cambió la
+     * cuenta (API Key o ID de cobrador). No bloquea el guardado.
      *
-     * @return string
-     */
-    public function getTitle()
-    {
-        $title = trim((string) Configuration::get('KHIPU_TITLE'));
-
-        return ('' === $title) ? 'Khipu' : $title;
-    }
-
-    /**
-     * Descripción bajo la fila. Sin valor guardado (false/null) usa la de
-     * fábrica; un texto vacío guardado a propósito se respeta.
+     * El resultado queda en la caché de medios, igual que en
+     * getAccountMethods() (5 min la lista buena, 1 min un fallo), así la
+     * página que se abre al guardar no vuelve a preguntar. Si la consulta falla
+     * y la cuenta es la misma de antes (cambió solo la llave secreta), se
+     * conserva el «último bueno» de esa cuenta.
      *
-     * @return string
+     * @return string '' sin credenciales completas; si no, 'ok' | 'rejected' | 'unreachable'
      */
-    public function getDescription()
+    private function verifyCredentials()
     {
-        $description = Configuration::get('KHIPU_DESCRIPTION');
-        if (false === $description || null === $description) {
-            return 'Paga con tu banco';
+        if (!$this->apiKey || !$this->merchantID) {
+            return '';
         }
 
-        return (string) $description;
+        $api = new KhipuApi($this->apiKey);
+        $lookup = $api->lookupPaymentMethods($this->merchantID);
+        $result = KhipuCredentials::verificationResult($lookup['status'], $lookup['methods']);
+
+        $fingerprint = md5($this->apiKey . '|' . $this->merchantID);
+        if ('ok' === $result) {
+            $this->writeConfigCache('KHIPU_PAYMENT_METHODS_CACHE', $fingerprint, $lookup['methods'], 300, $lookup['methods']);
+        } else {
+            $stale = $this->readConfigCache('KHIPU_PAYMENT_METHODS_CACHE', $fingerprint, true);
+            $lastGood = (null !== $stale) ? $stale['last_good'] : null;
+            if (null !== $stale && is_array($stale['value'])) {
+                $lastGood = $stale['value'];
+            }
+            $this->writeConfigCache('KHIPU_PAYMENT_METHODS_CACHE', $fingerprint, null, 60, $lastGood);
+        }
+
+        return $result;
     }
 
     /**
-     * Preferencia del comercio por el modo embebido. Ausente = activado.
+     * Tabla de medios que vale para la cuenta de ahora (ver KhipuMethodsTable).
+     *
+     * Sin tabla de esta cuenta se arma y se guarda una, la primera vez que hay
+     * lista de la cuenta:
+     * - sin tabla guardada (tienda que viene de la 4.5.2 y no pasó por el
+     *   upgrade con lista de revisados): con la configuración vieja, para que
+     *   siga ofreciendo lo mismo (KhipuMethodsTable::migrate());
+     * - con tabla de otro Merchant_ID: primera conexión, todo activo.
+     * Con tabla de esta cuenta, los medios que la cuenta ganó aparecen como
+     * nuevos (apagados) sin guardar nada: se guardan cuando el comercio guarda
+     * el panel con ellos a la vista.
+     * Sin lista de la cuenta (Khipu no responde y no hay un resultado bueno
+     * anterior) se devuelve la guardada, sin tocarla.
+     *
+     * @param array|null $accountMethods lista de getAccountMethods()
+     *
+     * @return array|null null si no hay tabla ni lista
+     */
+    public function getMethodsTable($accountMethods)
+    {
+        // Multitienda: una tienda con cobrador propio que todavía no guardó su
+        // tabla hereda la del resto, que es de otra cuenta. Esa no es «otra
+        // cuenta en esta tienda»: la tabla de la tienda se arma desde sus
+        // ajustes anteriores, igual que en la actualización.
+        $saved = KhipuMethodsTable::ownTable(
+            KhipuMethodsTable::decode(Configuration::get('KHIPU_METHODS_TABLE')),
+            $this->merchantID,
+            $this->inheritsMethodsTable()
+        );
+        $ids = KhipuMethods::accountMethodIds($accountMethods);
+        if (!$ids) {
+            return $saved;
+        }
+        if (KhipuMethodsTable::isFor($saved, $this->merchantID)) {
+            return KhipuMethodsTable::merge($saved, $ids, $this->merchantID);
+        }
+
+        $table = (null === $saved)
+            ? KhipuMethodsTable::migrate($ids, $this->merchantID, self::legacyMethodSettings())
+            : KhipuMethodsTable::firstConnection($ids, $this->merchantID);
+        Configuration::updateValue('KHIPU_METHODS_TABLE', KhipuMethodsTable::encode($table));
+
+        return $table;
+    }
+
+    /**
+     * ¿La tabla que lee esta tienda es heredada (del grupo o de todas las
+     * tiendas) y no una fila propia? Solo puede pasar con multitienda activa
+     * y en el contexto de una tienda.
      *
      * @return bool
      */
-    public function isEmbeddedEnabled()
+    private function inheritsMethodsTable()
     {
-        $value = Configuration::get('KHIPU_EMBEDDED');
-        if (false === $value || null === $value || '' === $value) {
-            return true;
+        if (!Shop::isFeatureActive() || Shop::CONTEXT_SHOP !== Shop::getContext()) {
+            return false;
         }
 
-        return '0' !== (string) $value;
+        return !Configuration::hasKey('KHIPU_METHODS_TABLE', null, null, (int) Shop::getContextShopID());
     }
 
     /**
-     * Medios de la cuenta que el comercio dejó marcados.
+     * Ajustes del checkout de la 4.5.2 y anteriores, para armar la tabla de
+     * medios. Se dejan de usar pero no se borran (se puede volver a la 4.5.x);
+     * se borran al desinstalar.
+     *
+     * @return array
+     */
+    public static function legacyMethodSettings()
+    {
+        return array(
+            'title' => Configuration::get('KHIPU_TITLE'),
+            'description' => Configuration::get('KHIPU_DESCRIPTION'),
+            'embedded' => Configuration::get('KHIPU_EMBEDDED'),
+            'enabled' => Configuration::get('KHIPU_ENABLED_METHODS'),
+            'reviewed' => Configuration::get('KHIPU_REVIEWED_METHODS'),
+        );
+    }
+
+    /**
+     * Medios que se ofrecen: los de la cuenta con su fila activa y sin la
+     * marca «nuevo», que además tienen controlador (fila en el checkout).
      *
      * @return array
      */
     public function getVisibleMethodIds()
     {
         $accountMethods = $this->getAccountMethods();
-
-        return KhipuMethods::visibleMethodIds(
-            $accountMethods,
-            Configuration::get('KHIPU_ENABLED_METHODS'),
-            $this->getReviewedMethodIds($accountMethods)
+        $active = KhipuMethodsTable::activeIds(
+            $this->getMethodsTable($accountMethods),
+            KhipuMethods::accountMethodIds($accountMethods)
         );
-    }
 
-    /**
-     * Medios que el comercio ya revisó en la configuración. Un medio que la
-     * cuenta gana después no se ofrece hasta que lo marque y guarde ahí.
-     *
-     * Sin lista guardada (tienda que viene de una versión anterior, o
-     * instalación nueva antes de la primera consulta) se guarda la de los
-     * medios que la cuenta tiene ahora: son los que la tienda ya ofrecía
-     * («ausente = todos») y siguen ofreciéndose sin que el comercio haga nada.
-     * Sin lista de la cuenta (Khipu no responde y no hay un resultado bueno
-     * anterior) no se guarda nada: no hay medios que ofrecer igual.
-     *
-     * @param array|null $accountMethods lista de getAccountMethods()
-     *
-     * @return array
-     */
-    public function getReviewedMethodIds($accountMethods)
-    {
-        $reviewed = KhipuMethods::reviewedIds(Configuration::get('KHIPU_REVIEWED_METHODS'));
-        if (null !== $reviewed) {
-            return $reviewed;
-        }
-        $ids = KhipuMethods::accountMethodIds($accountMethods);
-        if ($ids) {
-            Configuration::updateValue('KHIPU_REVIEWED_METHODS', json_encode($ids));
-        }
-
-        return $ids;
+        return array_values(array_filter($active, function ($id) {
+            return null !== KhipuMethods::urlKey($id);
+        }));
     }
 
     /**
@@ -911,33 +1164,30 @@ class KhipuPayment extends PaymentModule
     }
 
     /**
-     * Si la cuenta soporta el modo embebido: tiene al menos un medio revisado
-     * que se abre en Khipu Web (transferencia simplificada, LigoPay o NAVE).
+     * Si el medio se paga embebido (en el modal de Khipu Web): se abre en
+     * Khipu Web, su fila está en embebido y la cuenta todavía lo tiene.
+     *
+     * @param string $methodId
      *
      * @return bool
      */
-    public function isEmbeddedAvailable()
+    public function isEmbeddedFor($methodId)
     {
         $accountMethods = $this->getAccountMethods();
 
-        return KhipuMethods::embeddedAvailable($accountMethods, $this->getReviewedMethodIds($accountMethods));
+        return in_array($methodId, KhipuMethods::accountMethodIds($accountMethods), true)
+            && KhipuMethodsTable::isEmbedded($this->getMethodsTable($accountMethods), $methodId);
     }
+
+    /** Pedidos que una pasada del cron cancela como máximo: cada uno puede costar una llamada a Khipu. */
+    const EXPIRED_BATCH = 25;
+    /** Los que cancela una visita al checkout: pocos, para no hacer esperar al comprador. */
+    const EXPIRED_CHECKOUT_BATCH = 3;
 
     /**
-     * Modo embebido efectivo: lo quiere el comercio y la cuenta lo permite.
-     *
-     * @return bool
+     * @param int $limit pedidos vencidos que se revisan en esta pasada
      */
-    public function isEmbeddedActive()
-    {
-        return $this->isEmbeddedEnabled() && $this->isEmbeddedAvailable();
-    }
-
-
-    /** Pedidos que una visita al checkout cancela como máximo: cada uno puede costar una llamada a Khipu. */
-    const EXPIRED_BATCH = 25;
-
-    public function cancelExpiredOrders()
+    public function cancelExpiredOrders($limit = self::EXPIRED_BATCH)
     {
         // Antes, sin KHIPU_MINUTES_TIMEOUT guardado el plazo era 0 y la visita
         // de cualquier comprador cancelaba todos los pedidos en espera.
@@ -966,7 +1216,7 @@ class KhipuPayment extends PaymentModule
             AND m.`message` LIKE \'' . pSQL(KhipuEmbeddedRules::REVIEW_NOTE_PREFIX) . '%\'
         ) 
         ORDER BY o.`date_add` ASC 
-        LIMIT ' . (int)self::EXPIRED_BATCH
+        LIMIT ' . max(1, min((int)$limit, (int)self::EXPIRED_BATCH))
         );
 
         if ($result) {
@@ -974,8 +1224,18 @@ class KhipuPayment extends PaymentModule
             $sawUnknown = false;
 
             foreach ($result as $order_data) {
-                $order = new Order((int)$order_data['id_order']);
-                $outcome = $this->cancelOpenOrderOutcome($order);
+                // Un pedido que no se puede cancelar (por ejemplo, falla el
+                // hook de otro módulo al cambiar el estado) no tumba la página
+                // que llamó ni frena a los demás: se salta, queda en el log y
+                // la próxima pasada espera.
+                try {
+                    $order = new Order((int)$order_data['id_order']);
+                    $outcome = $this->cancelOpenOrderOutcome($order);
+                } catch (Exception $e) {
+                    $outcome = $this->expiredOrderFailed((int)$order_data['id_order'], $e);
+                } catch (Throwable $e) {
+                    $outcome = $this->expiredOrderFailed((int)$order_data['id_order'], $e);
+                }
 
                 // El pago sigue vivo y Khipu no deja borrarlo: el pedido no se
                 // cancela, pero tampoco se reintenta en cada pasada para
@@ -1011,6 +1271,26 @@ class KhipuPayment extends PaymentModule
                 );
             }
         }
+    }
+
+    /**
+     * @param int                 $idOrder
+     * @param Exception|Throwable $e
+     *
+     * @return string KhipuEmbeddedRules::KEEP_UNKNOWN
+     */
+    private function expiredOrderFailed($idOrder, $e)
+    {
+        try {
+            PrestaShopLogger::addLog(
+                'Khipu: no se pudo cancelar el pedido vencido (' . get_class($e) . ': ' . $e->getMessage() . '); se reintenta en la próxima pasada.',
+                3, null, 'Order', (int)$idOrder, true
+            );
+        } catch (Exception $logError) {
+        } catch (Throwable $logError) {
+        }
+
+        return KhipuEmbeddedRules::KEEP_UNKNOWN;
     }
 
     /**
@@ -1289,14 +1569,168 @@ class KhipuPayment extends PaymentModule
             // y el comprador volvía a un carro vacío.
             $order->current_state = $canceledState;
 
+            // El pedido no se pagó: sus cupones vuelven a estar disponibles.
+            $this->releaseCartRulesOf($order);
+
             return KhipuEmbeddedRules::ORDER_CANCELED;
         } finally {
             $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lock) . '\')', false);
         }
     }
 
+    /**
+     * Avisos que no se descartan mientras dure el
+     * problema, arriba de cada página del admin (también la del módulo). Solo
+     * para empleados que pueden ver los módulos.
+     *
+     * @return string
+     */
+    public function hookDisplayAdminAfterHeader($params)
+    {
+        return $this->renderAlertsOnce();
+    }
+
+    /**
+     * Los mismos avisos en PrestaShop 9, donde las páginas heredadas del admin
+     * (Inicio, configuración de módulos) no ejecutan displayAdminAfterHeader
+     * pero sí este hook. En versiones anteriores no muestra nada: ahí los
+     * avisos ya salen en todas las páginas por el otro hook.
+     *
+     * @return string
+     */
+    public function hookDisplayDashboardTop($params)
+    {
+        if (version_compare(_PS_VERSION_, '9.0.0', '<')) {
+            return '';
+        }
+
+        return $this->renderAlertsOnce();
+    }
+
+    /** Si los avisos ya salieron en esta página. */
+    private static $alertsRendered = false;
+
+    /**
+     * Los avisos, una sola vez por página aunque corran los dos hooks.
+     *
+     * @return string
+     */
+    private function renderAlertsOnce()
+    {
+        if (self::$alertsRendered) {
+            return '';
+        }
+        self::$alertsRendered = true;
+
+        return $this->renderAlerts();
+    }
+
+    /** @return string */
+    private function renderAlerts()
+    {
+        if (!$this->employeeCanSeeAlerts()) {
+            return '';
+        }
+        $html = '';
+        $url = $this->context->link->getAdminLink('AdminModules', true, array(), array('configure' => $this->name));
+        $link = ' <a href="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8') . '">'
+            . htmlspecialchars($this->l('Ir a la configuración de Khipu'), ENT_QUOTES, 'UTF-8') . '</a>';
+
+        $rejection = KhipuAlerts::apiKeyRejection();
+        if (null !== $rejection) {
+            $text = sprintf(
+                $this->l('desde el %1$s la API de Khipu rechaza la API Key configurada (HTTP %2$d). Revisa la API Key en la configuración del módulo Khipu y guarda los cambios: Khipu vuelve a aparecer en el checkout cuando la API la acepte.'),
+                date('Y-m-d H:i', (int) $rejection['ts']),
+                (int) $rejection['code']
+            );
+            $html .= '<div class="alert alert-danger khipu-alert-api-key"><strong>'
+                . htmlspecialchars($this->l('Khipu está deshabilitado en tu checkout'), ENT_QUOTES, 'UTF-8') . '</strong>: '
+                . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . $link . '</div>';
+        }
+
+        $signature = KhipuAlerts::signatureWarning();
+        if (null !== $signature) {
+            $text = sprintf(
+                $this->l('las últimas %d notificaciones de pago recibidas no coinciden con la Llave secreta configurada. Los pedidos pagados con Khipu pueden quedar pendientes: revisa que la Llave secreta del módulo sea la de tu cuenta de cobrador de Khipu y guarda los cambios.'),
+                (int) $signature['count']
+            );
+            $html .= '<div class="alert alert-warning khipu-alert-signature"><strong>'
+                . htmlspecialchars($this->l('Revisa la Llave secreta de Khipu'), ENT_QUOTES, 'UTF-8') . '</strong>: '
+                . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . $link . '</div>';
+        }
+
+        return $html;
+    }
+
+    /**
+     * Respaldo de la reprueba para tiendas sin el módulo «Tareas
+     * cron»: al cargar el admin, si ya toca, una sola llamada. Nunca en el
+     * checkout, para no hacer esperar al comprador.
+     *
+     * @return string
+     */
+    public function hookDisplayBackOfficeHeader($params)
+    {
+        if ($this->active) {
+            KhipuAlerts::recheckApiKey();
+        }
+
+        return '';
+    }
+
+    /**
+     * El módulo oficial «Tareas cron» (cronjobs) llama a este hook
+     * con la frecuencia de getCronFrequency().
+     */
+    public function hookActionCronJob($params)
+    {
+        if ($this->active) {
+            KhipuAlerts::recheckApiKey();
+            // El vencimiento de pedidos en espera también corre acá, con el
+            // lote completo; el checkout revisa solo unos pocos por visita.
+            if (!KhipuAlerts::isApiKeyRejected()) {
+                $this->cancelExpiredOrders();
+            }
+        }
+    }
+
+    /**
+     * Frecuencia para el módulo «Tareas cron»: cada hora.
+     *
+     * @return array
+     */
+    public function getCronFrequency()
+    {
+        return array('hour' => -1, 'day' => -1, 'month' => -1, 'day_of_week' => -1);
+    }
+
+    /** @return bool */
+    private function employeeCanSeeAlerts()
+    {
+        $employee = isset($this->context->employee) ? $this->context->employee : null;
+        if (!($employee instanceof Employee) || !$employee->id) {
+            return false;
+        }
+
+        if (defined('_PS_ADMIN_PROFILE_') && (int) $employee->id_profile === (int) _PS_ADMIN_PROFILE_) {
+            return true;
+        }
+        // El gestor de módulos es AdminModulesSf en 1.7 y 8.x y AdminModules
+        // antes; can() con una pestaña que no existe siempre da false.
+        foreach (array('AdminModulesSf', 'AdminModules') as $tab) {
+            if ((int) Tab::getIdFromClassName($tab) > 0) {
+                return $employee->can('view', $tab);
+            }
+        }
+
+        return false;
+    }
+
     public function getContent()
     {
+        // Lo que dijo Khipu de las credenciales recién cambiadas ('' si
+        // no se verificaron en este guardado). Ver verifyCredentials().
+        $credentialsCheck = '';
         if (Tools::isSubmit('khipu_updateSettings')) {
             // Los ajustes están partidos en dos paneles y cada formulario manda
             // solo sus propios campos. Hay que comprobar presencia antes de
@@ -1334,21 +1768,6 @@ class KhipuPayment extends PaymentModule
                     (Tools::getValue('refundOrderState') === 'refund') ? 'refund' : ''
                 );
             }
-            // is_string: un `title[]=` malicioso llegaría como array y trim() lo
-            // rechazaría con TypeError en PHP 8.
-            if (is_string(Tools::getValue('title'))) {
-                Configuration::updateValue('KHIPU_TITLE', trim(Tools::getValue('title')));
-            }
-            if (is_string(Tools::getValue('description'))) {
-                Configuration::updateValue('KHIPU_DESCRIPTION', trim(Tools::getValue('description')));
-            }
-            // Una casilla desmarcada no viaja en el POST: embedded_present dice
-            // que el formulario sí la mostró, y entonces su ausencia es un "no".
-            // Con el interruptor bloqueado (la cuenta no tiene ningún medio que
-            // se abra en Khipu Web) no viene, y el ajuste guardado no se pisa.
-            if (Tools::getIsset('embedded_present')) {
-                Configuration::updateValue('KHIPU_EMBEDDED', Tools::getIsset('embedded') ? '1' : '0');
-            }
             // La caché de la billetera es de la credencial anterior.
             // La de medios de pago NO se borra: guarda el último resultado bueno
             // y guardar un panel cualquiera lo perdería justo cuando Khipu esté
@@ -1361,41 +1780,41 @@ class KhipuPayment extends PaymentModule
             $this->secretCode = Configuration::get('KHIPU_SECRETCODE');
             $this->minutesTimeout = Configuration::get('KHIPU_MINUTES_TIMEOUT');
 
-            // Va después de refrescar las credenciales: la lista de medios se
-            // consulta con las vigentes. Igual que `embedded`, una lista vacía
-            // (todas desmarcadas) solo se guarda si el campo se mostró.
-            // Sin lista de la cuenta (Khipu no respondió) no se guarda nada:
-            // normalizarla contra una lista vacía borraría la selección.
-            //
-            // Con otra cuenta la selección enviada no vale: se descartan la
-            // guardada y los revisados. La página que se abre al guardar muestra
-            // los medios de la cuenta nueva, que pasan a revisados y habilitados
-            // (ver getReviewedMethodIds()).
+            // Con otra cuenta se descarta la selección vieja (claves de la 4.5.2,
+            // que solo se leen para armar la primera tabla): la tabla de esta
+            // cuenta nace en la primera conexión, con todo activo.
             if ($credentialsChanged) {
                 Configuration::deleteByName('KHIPU_ENABLED_METHODS');
                 Configuration::deleteByName('KHIPU_REVIEWED_METHODS');
             }
+            // Con credenciales nuevas se le pregunta a Khipu en el momento.
+            // Ya quedaron guardadas: el resultado solo se muestra. Con una
+            // respuesta buena la lista queda fresca en la caché.
+            if ($credentialsChanged) {
+                $credentialsCheck = $this->verifyCredentials();
+            } else {
+                // Guardar el panel también vuelve a probar una API key
+                // rechazada (sin marca no hace nada).
+                KhipuAlerts::recheckApiKey(true);
+            }
+            // Guardar el panel borra el aviso de la Llave.
+            KhipuAlerts::recordSignatureMatch();
+
+            // Ediciones de la tabla de medios. Va después de refrescar las
+            // credenciales: la lista de medios se consulta con las vigentes.
+            // Con otra cuenta las filas enviadas son de la anterior: no valen.
+            // Sin lista de la cuenta no se toca la tabla. Solo se editan las
+            // filas que el formulario mostró (shownMethods): un medio que llegó
+            // a la cuenta después de abrir la página sigue como nuevo.
             $accountMethods = $this->getAccountMethods();
-            $accountIds = KhipuMethods::accountMethodIds($accountMethods);
-            if (!$credentialsChanged && Tools::getIsset('enabledMethods_present') && count($accountIds) > 0) {
-                // Solo cuenta como revisado lo que el formulario mostró
-                // (shownMethods): un medio que llegó a la cuenta después de
-                // abrir la página sigue como nuevo.
-                $reviewed = $this->getReviewedMethodIds($accountMethods);
-                Configuration::updateValue(
-                    'KHIPU_ENABLED_METHODS',
-                    json_encode(KhipuMethods::selectionToSave(
-                        Tools::getValue('enabledMethods'),
-                        Tools::getValue('shownMethods'),
-                        $accountIds,
-                        Configuration::get('KHIPU_ENABLED_METHODS'),
-                        $reviewed
-                    ))
-                );
-                Configuration::updateValue(
-                    'KHIPU_REVIEWED_METHODS',
-                    json_encode(KhipuMethods::mergeReviewed($reviewed, Tools::getValue('shownMethods'), $accountIds))
-                );
+            if (!$credentialsChanged && Tools::getIsset('methods_present')
+                && count(KhipuMethods::accountMethodIds($accountMethods)) > 0) {
+                $table = $this->getMethodsTable($accountMethods);
+                if (null !== $table) {
+                    Configuration::updateValue('KHIPU_METHODS_TABLE', KhipuMethodsTable::encode(
+                        KhipuMethodsTable::applyEdits($table, Tools::getValue('methods'), Tools::getValue('shownMethods'))
+                    ));
+                }
             }
         }
 
@@ -1410,21 +1829,28 @@ class KhipuPayment extends PaymentModule
             if (!$idCurrency) {
                 $idCurrency = (int) Configuration::get('PS_CURRENCY_DEFAULT');
             }
-            $walletBalanceDisplay = Tools::displayPrice((float) $wallet['balance'], new Currency($idCurrency));
+            $walletBalanceDisplay = KhipuCompat::displayPrice((float) $wallet['balance'], new Currency($idCurrency));
         }
 
         $accountMethods = $this->getAccountMethods();
-        $savedMethods = Configuration::get('KHIPU_ENABLED_METHODS');
-        $reviewedMethods = $this->getReviewedMethodIds($accountMethods);
+        $accountIds = KhipuMethods::accountMethodIds($accountMethods);
+        $table = $this->getMethodsTable($accountMethods);
         $accountMethodsList = array();
-        foreach (KhipuMethods::accountMethodIds($accountMethods) as $methodId) {
-            $isNew = KhipuMethods::isNew($methodId, $reviewedMethods);
+        foreach ($accountIds as $methodId) {
+            $row = $table['methods'][$methodId];
             $accountMethodsList[] = array(
                 'id' => $methodId,
                 'label' => KhipuMethods::label($methodId),
-                // Un medio nuevo nunca viene marcado: se habilita a mano.
-                'checked' => !$isNew && KhipuMethods::isSelected($methodId, $savedMethods),
-                'is_new' => $isNew,
+                // Un medio nuevo viene apagado: se habilita a mano.
+                'active' => $row['active'] && empty($row['new']),
+                'is_new' => !empty($row['new']),
+                'title' => $row['title'],
+                'description' => $row['description'],
+                'embedded' => KhipuMethodsTable::EMBEDDED === $row['mode'],
+                'supports_embedded' => KhipuMethods::opensInKhipuWeb($methodId),
+                // Un id sin controlador (medio que el módulo no conoce) se ve
+                // en la tabla pero no genera fila en el checkout.
+                'in_checkout' => null !== KhipuMethods::urlKey($methodId),
             );
         }
 
@@ -1438,14 +1864,14 @@ class KhipuPayment extends PaymentModule
             'data_apikey_set' => '' !== trim((string) $this->apiKey),
             'data_minutesTimeout' => $this->minutesTimeout,
             'data_refundOrderState' => Configuration::get('KHIPU_REFUND_ORDER_STATE'),
-            'data_title' => $this->getTitle(),
-            'data_description' => $this->getDescription(),
-            'data_embedded' => $this->isEmbeddedEnabled(),
-            'embedded_available' => KhipuMethods::embeddedAvailable($accountMethods, $reviewedMethods),
             'account_methods' => $accountMethodsList,
+            'methods_has_new' => KhipuMethodsTable::hasNew($table, $accountIds),
+            'title_max' => KhipuMethodsTable::TITLE_MAX,
+            'description_max' => KhipuMethodsTable::DESCRIPTION_MAX,
             // Hay credenciales pero no hay lista (ni buena anterior): la
             // plantilla avisa en vez de mostrar una lista vacía sin explicar.
             'account_methods_error' => (null === $accountMethods) && $this->apiKey && $this->merchantID ? true : false,
+            'credentials_check' => $credentialsCheck,
             'wallet' => $wallet,
             'wallet_balance_display' => $walletBalanceDisplay,
             'version' => $this->version,
@@ -1478,7 +1904,7 @@ class KhipuPayment extends PaymentModule
      */
     public function validateOrder($id_cart, $id_order_state, $amount_paid, $payment_method = 'Unknown',
                                   $message = null, $extra_vars = array(), $currency_special = null, $dont_touch_amount = false,
-                                  $secure_key = false, Shop $shop = null, ?string $order_reference = null)
+                                  $secure_key = false, ?Shop $shop = null, ?string $order_reference = null)
     {
         if (self::DEBUG_MODE) {
             PrestaShopLogger::addLog('PaymentModule::validateOrder - Function called', 1, null, 'Cart', (int)$id_cart, true);
@@ -1637,8 +2063,8 @@ class KhipuPayment extends PaymentModule
                     $order->total_wrapping_tax_incl = (float)abs($this->context->cart->getOrderTotal(true, Cart::ONLY_WRAPPING, $order->product_list, $id_carrier));
                     $order->total_wrapping = $order->total_wrapping_tax_incl;
 
-                    $order->total_paid_tax_excl = (float)Tools::ps_round((float)$this->context->cart->getOrderTotal(false, Cart::BOTH, $order->product_list, $id_carrier), _PS_PRICE_COMPUTE_PRECISION_);
-                    $order->total_paid_tax_incl = (float)Tools::ps_round((float)$this->context->cart->getOrderTotal(true, Cart::BOTH, $order->product_list, $id_carrier), _PS_PRICE_COMPUTE_PRECISION_);
+                    $order->total_paid_tax_excl = (float)Tools::ps_round((float)$this->context->cart->getOrderTotal(false, Cart::BOTH, $order->product_list, $id_carrier), KhipuCompat::computePrecision());
+                    $order->total_paid_tax_incl = (float)Tools::ps_round((float)$this->context->cart->getOrderTotal(true, Cart::BOTH, $order->product_list, $id_carrier), KhipuCompat::computePrecision());
                     $order->total_paid = $order->total_paid_tax_incl;
                     $order->round_mode = Configuration::get('PS_PRICE_ROUND_MODE');
                     $order->round_type = Configuration::get('PS_ROUND_TYPE');
@@ -1662,7 +2088,7 @@ class KhipuPayment extends PaymentModule
                     // We don't use the following condition to avoid the float precision issues : http://www.php.net/manual/en/language.types.float.php
                     // if ($order->total_paid != $order->total_paid_real)
                     // We use number_format in order to compare two string
-                    if ($order_status->logable && number_format($cart_total_paid, _PS_PRICE_COMPUTE_PRECISION_) != number_format($amount_paid, _PS_PRICE_COMPUTE_PRECISION_)) {
+                    if ($order_status->logable && number_format($cart_total_paid, KhipuCompat::computePrecision()) != number_format($amount_paid, KhipuCompat::computePrecision())) {
                         $id_order_state = Configuration::get('PS_OS_ERROR');
                     }
 
@@ -1776,14 +2202,14 @@ class KhipuPayment extends PaymentModule
                             'id_product' => $product['id_product'],
                             'reference' => $product['reference'],
                             'name' => $product['name'] . (isset($product['attributes']) ? ' - ' . $product['attributes'] : ''),
-                            'price' => Tools::displayPrice($product_price * $product['quantity'], $this->context->currency, false),
+                            'price' => KhipuCompat::displayPrice($product_price * $product['quantity'], $this->context->currency),
                             'quantity' => $product['quantity'],
                             'customization' => array()
                         );
 
                         if (isset($product['price']) && $product['price']) {
-                            $product_var_tpl['unit_price'] = Tools::displayPrice($product['price'], $this->context->currency, false);
-                            $product_var_tpl['unit_price_full'] = Tools::displayPrice($product['price'], $this->context->currency, false)
+                            $product_var_tpl['unit_price'] = KhipuCompat::displayPrice($product['price'], $this->context->currency);
+                            $product_var_tpl['unit_price_full'] = KhipuCompat::displayPrice($product['price'], $this->context->currency)
                                 . ' ' . $product['unity'];
                         } else {
                             $product_var_tpl['unit_price'] = $product_var_tpl['unit_price_full'] = '';
@@ -1809,7 +2235,7 @@ class KhipuPayment extends PaymentModule
                                 $product_var_tpl['customization'][] = array(
                                     'customization_text' => $customization_text,
                                     'customization_quantity' => $customization_quantity,
-                                    'quantity' => Tools::displayPrice($customization_quantity * $product_price, $this->context->currency, false)
+                                    'quantity' => KhipuCompat::displayPrice($customization_quantity * $product_price, $this->context->currency)
                                 );
                             }
                         }
@@ -1897,7 +2323,7 @@ class KhipuPayment extends PaymentModule
                                 $orderLanguage = new Language((int)$order->id_lang);
 
                                 $params = array(
-                                    '{voucher_amount}' => Tools::displayPrice($voucher->reduction_amount, $this->context->currency, false),
+                                    '{voucher_amount}' => KhipuCompat::displayPrice($voucher->reduction_amount, $this->context->currency),
                                     '{voucher_num}' => $voucher->code,
                                     '{firstname}' => $this->context->customer->firstname,
                                     '{lastname}' => $this->context->customer->lastname,
@@ -1939,7 +2365,7 @@ class KhipuPayment extends PaymentModule
 
                         $cart_rules_list[] = array(
                             'voucher_name' => $cart_rule['obj']->name,
-                            'voucher_reduction' => ($values['tax_incl'] != 0.00 ? '-' : '') . Tools::displayPrice($values['tax_incl'], $this->context->currency, false)
+                            'voucher_reduction' => ($values['tax_incl'] != 0.00 ? '-' : '') . KhipuCompat::displayPrice($values['tax_incl'], $this->context->currency)
                         );
                     }
 
@@ -2059,19 +2485,19 @@ class KhipuPayment extends PaymentModule
                             '{invoice_phone}' => ($invoice->phone) ? $invoice->phone : $invoice->phone_mobile,
                             '{invoice_other}' => $invoice->other,
                             '{order_name}' => $order->getUniqReference(),
-                            '{date}' => Tools::displayDate(date('Y-m-d H:i:s'), null, 1),
+                            '{date}' => KhipuCompat::displayFullDate(date('Y-m-d H:i:s')),
                             '{carrier}' => ($virtual_product || !isset($carrier->name)) ? $this->trans('No carrier', array(), 'Admin.Payment.Notification') : $carrier->name,
                             '{payment}' => Tools::substr($order->payment, 0, 255),
                             '{products}' => $product_list_html,
                             '{products_txt}' => $product_list_txt,
                             '{discounts}' => $cart_rules_list_html,
                             '{discounts_txt}' => $cart_rules_list_txt,
-                            '{total_paid}' => Tools::displayPrice($order->total_paid, $this->context->currency, false),
-                            '{total_products}' => Tools::displayPrice(Product::getTaxCalculationMethod() == PS_TAX_EXC ? $order->total_products : $order->total_products_wt, $this->context->currency, false),
-                            '{total_discounts}' => Tools::displayPrice($order->total_discounts, $this->context->currency, false),
-                            '{total_shipping}' => Tools::displayPrice($order->total_shipping, $this->context->currency, false),
-                            '{total_wrapping}' => Tools::displayPrice($order->total_wrapping, $this->context->currency, false),
-                            '{total_tax_paid}' => Tools::displayPrice(($order->total_products_wt - $order->total_products) + ($order->total_shipping_tax_incl - $order->total_shipping_tax_excl), $this->context->currency, false));
+                            '{total_paid}' => KhipuCompat::displayPrice($order->total_paid, $this->context->currency),
+                            '{total_products}' => KhipuCompat::displayPrice(Product::getTaxCalculationMethod() == PS_TAX_EXC ? $order->total_products : $order->total_products_wt, $this->context->currency),
+                            '{total_discounts}' => KhipuCompat::displayPrice($order->total_discounts, $this->context->currency),
+                            '{total_shipping}' => KhipuCompat::displayPrice($order->total_shipping, $this->context->currency),
+                            '{total_wrapping}' => KhipuCompat::displayPrice($order->total_wrapping, $this->context->currency),
+                            '{total_tax_paid}' => KhipuCompat::displayPrice(($order->total_products_wt - $order->total_products) + ($order->total_shipping_tax_incl - $order->total_shipping_tax_excl), $this->context->currency));
 
                         if (is_array($extra_vars)) {
                             $data = array_merge($data, $extra_vars);
@@ -2121,7 +2547,8 @@ class KhipuPayment extends PaymentModule
                         $product_list = $order->getProducts();
                         foreach ($product_list as $product) {
                             // if the available quantities depends on the physical stock
-                            if (StockAvailable::dependsOnStock($product['product_id'])) {
+                            if (method_exists('StockAvailable', 'dependsOnStock')
+                                && StockAvailable::dependsOnStock($product['product_id'])) {
                                 // synchronizes
                                 StockAvailable::synchronize($product['product_id'], $order->id_shop);
                             }
@@ -2130,14 +2557,18 @@ class KhipuPayment extends PaymentModule
 
                     $order->updateOrderDetailTax();
 
-                    // sync all stock
-                    (new StockManager())->updatePhysicalProductQuantity(
-                        (int)$order->id_shop,
-                        (int)Configuration::get('PS_OS_ERROR'),
-                        (int)Configuration::get('PS_OS_CANCELED'),
-                        null,
-                        (int)$order->id
-                    );
+                    // sync all stock. El método existe desde PrestaShop 1.7.2;
+                    // en 1.7.0 y 1.7.1 el core tampoco lo llama al crear un pedido.
+                    $stockManager = new StockManager();
+                    if (method_exists($stockManager, 'updatePhysicalProductQuantity')) {
+                        $stockManager->updatePhysicalProductQuantity(
+                            (int)$order->id_shop,
+                            (int)Configuration::get('PS_OS_ERROR'),
+                            (int)Configuration::get('PS_OS_CANCELED'),
+                            null,
+                            (int)$order->id
+                        );
+                    }
                 } else {
                     $error = $this->trans('Order creation failed', array(), 'Admin.Payment.Notification');
                     PrestaShopLogger::addLog($error, 4, '0000002', 'Cart', intval($order->id_cart));

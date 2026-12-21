@@ -13,7 +13,7 @@ Necesitas:
 
 - Una cuenta habilitada para cobrar en [khipu.com](https://khipu.com/login/auth).
 - PrestaShop **1.7 a 8.x**.
-- PHP con la extensión **cURL** habilitada en el servidor.
+- PHP **7.1 o superior**, con la extensión **cURL** habilitada en el servidor.
 - La tienda publicada en **HTTPS** y accesible desde Internet: Khipu confirma el pago
   llamando a una URL de tu tienda. Si esa URL no es alcanzable, los pedidos quedan
   esperando pago aunque el cliente haya pagado.
@@ -58,20 +58,27 @@ en tickets, correos ni capturas de pantalla.
    se borra y Khipu deja de funcionar hasta que la vuelvas a ingresar.
    - **Minutos para realizar el pago**: cuánto tiempo esperas el pago antes de cancelar
      el pedido y devolver el stock. Por defecto **360** (6 horas).
-   - **Título**: el nombre que ve el comprador. Por defecto **Khipu**.
-   - **Descripción**: el texto que ve el comprador al elegir Khipu. Por defecto **Paga
-     con tu banco**.
-   - **Modo de pago**: **Embebido** o **Redirección** (ver
-     [Modo de pago](#modo-de-pago-embebido-o-redirección)).
-   - **Medios de pago a mostrar**: las casillas de los medios que tu cuenta tiene
-     habilitados (ver [Medios de pago](#medios-de-pago-que-verás-en-el-checkout)). Esta
-     lista aparece cuando ya guardaste las credenciales. Se omiten los medios que no sirven
-     para pagar una compra (por ejemplo, el débito directo). Si tu cuenta tiene un medio
-     que este módulo todavía no sabe cobrar, verás su casilla pero no aparecerá como fila
-     en el checkout. Si Khipu habilita un medio nuevo en tu cuenta, su casilla aparece
-     **desmarcada y con la etiqueta «Nuevo»**: no se ofrece a tus compradores hasta que la
-     marques y guardes (ver [Medios nuevos en tu cuenta](#medios-nuevos-en-tu-cuenta)).
-9. Presiona **Guardar**. Listo: Khipu ya aparece como medio de pago en tu tienda.
+9. Presiona **Guardar**. El módulo guarda las credenciales, le pregunta a Khipu si las
+   acepta (verás un aviso verde, rojo o amarillo) y trae los medios de pago de tu cuenta.
+10. Revisa la tabla **Medios de pago**: una fila por cada medio que tu cuenta tiene
+    habilitado (ver [Medios de pago](#medios-de-pago-que-verás-en-el-checkout)), con estas
+    columnas:
+    - **Activo**: si se ofrece en el checkout. La primera vez que conectas una cuenta,
+      todos quedan activos.
+    - **Nombre en el checkout**: el texto completo de la fila. Por defecto
+      **Khipu - {Medio}** (por ejemplo, «Khipu - Transferencia simplificada»). Hasta 60
+      caracteres, sin HTML. Si lo dejas vacío, se conserva el anterior.
+    - **Descripción**: el texto que ve el comprador al elegir ese medio. Por defecto
+      **Paga con tu banco**. Hasta 255 caracteres; puede quedar vacía.
+    - **Modo**: **Embebido** o **Redirección** (ver
+      [Modo de pago](#modo-de-pago-embebido-o-redirección)). La transferencia normal dice
+      «Siempre redirige».
+
+    Una fila apagada conserva su nombre, su descripción y su modo. Se omiten los medios
+    que no sirven para pagar una compra (por ejemplo, el débito directo). Si tu cuenta
+    tiene un medio que este módulo todavía no sabe cobrar, verás su fila pero no aparecerá
+    en el checkout.
+11. Presiona **Guardar**. Listo: Khipu ya aparece como medio de pago en tu tienda.
 
 > **Verifica la instalación con una compra de prueba de monto bajo.** Es la forma más
 > rápida de confirmar que el servidor recibe la notificación de Khipu y que el pedido
@@ -80,18 +87,22 @@ en tickets, correos ni capturas de pantalla.
 ### Medios de pago que verás en el checkout
 
 El módulo consulta a Khipu qué medios tiene habilitados tu cuenta y muestra **una fila por
-cada uno**, con el nombre **{Título} - {Medio}**. Con el título por defecto:
+cada uno**, con el nombre y la descripción de su fila en la tabla. Con los nombres por
+defecto:
 
-| Fila en el checkout | Imagen |
+| Fila en el checkout | Ícono |
 |---|---|
-| **Khipu - Transferencia normal** | Sí |
-| **Khipu - Transferencia simplificada** | Sí |
-| **Khipu - LigoPay** | No |
-| **Khipu - Pago por QR** | No |
+| **Khipu - Transferencia normal** | El de tu país: Chile, Perú o Argentina |
+| **Khipu - Transferencia simplificada** | El de Chile; en Perú y Argentina, el anterior |
+| **Khipu - LigoPay** | QR de Perú |
+| **Khipu - Pago por QR** | QR de Argentina |
 
-- Una fila aparece solo si **tu cuenta Khipu tiene ese medio habilitado** y la casilla
-  correspondiente está marcada en **Medios de pago a mostrar**. Al configurar el módulo
-  por primera vez (o al cambiar de cuenta) están marcados todos los que tu cuenta tiene.
+El país del ícono sale de la moneda con que paga el comprador: pesos chilenos → Chile,
+soles → Perú, pesos argentinos → Argentina. Con otra moneda se usan los de Chile.
+
+- Una fila aparece solo si **tu cuenta Khipu tiene ese medio habilitado** y su fila está
+  **activa** en la tabla **Medios de pago**. Al configurar el módulo por primera vez (o al
+  cambiar de cuenta) quedan activos todos los que tu cuenta tiene.
 
 ### Medios nuevos en tu cuenta
 
@@ -99,16 +110,15 @@ Si Khipu habilita un medio en tu cuenta después de que configuraste el módulo,
 solo en el checkout**: nadie lo revisó todavía. Mientras tanto:
 
 - No se ofrece a tus compradores, ni siquiera entrando a la dirección del medio.
-- En **Medios de pago a mostrar** aparece desmarcado, con la etiqueta **«Nuevo»** y el aviso
-  «Khipu habilitó este medio en tu cuenta. No se ofrece en el checkout hasta que lo marques
-  y guardes».
-- Para ofrecerlo, márcalo y guarda. Si guardas sin marcarlo, queda revisado y oculto, y la
-  etiqueta desaparece.
-- Si un medio desaparece de tu cuenta y vuelve, queda como lo dejaste: ofrecido si estaba
-  marcado, oculto si no. No vuelve a aparecer como «Nuevo».
+- En la tabla **Medios de pago** aparece apagado, con la etiqueta **«Nuevo, sin
+  habilitar»**, y arriba de la tabla un aviso dice que Khipu habilitó medios nuevos.
+- Para ofrecerlo, actívalo y guarda. Si guardas sin activarlo, queda revisado y apagado, y
+  la etiqueta desaparece.
+- Si un medio desaparece de tu cuenta y vuelve, queda como lo dejaste: con su nombre, su
+  descripción, su modo y activo o no. No vuelve a aparecer como «Nuevo».
 - Si Khipu no responde, el módulo no olvida lo que revisaste ni habilita nada nuevo.
 
-- **Orden:** la transferencia simplificada se muestra siempre primero y la transferencia normal siempre al final, tanto en las casillas de «Medios de pago a mostrar» como en el checkout. Los demás medios, si los hay, quedan en medio en el orden en que Khipu los entrega. Son dos reglas independientes: si tu cuenta solo tiene, por ejemplo, simplificada y normal, salen en ese orden.
+- **Orden:** la transferencia simplificada se muestra siempre primero y la transferencia normal siempre al final, tanto en la tabla «Medios de pago» como en el checkout. Los demás medios, si los hay, quedan en medio en el orden en que Khipu los entrega. Son dos reglas independientes: si tu cuenta solo tiene, por ejemplo, simplificada y normal, salen en ese orden.
 - El módulo **no aplica reglas por moneda ni por país**: lo único que decide es lo que tu
   cuenta tiene habilitado. Lo que sí sigue valiendo es la restricción de monedas y países
   de **Módulos → Pagos → Preferencias** de PrestaShop, que es de la plataforma.
@@ -143,8 +153,10 @@ incorrectos, la consulta a Khipu falla y el módulo no ofrece ningún medio de p
 
 ### Modo de pago: Embebido o Redirección
 
-El **Modo de pago** es un interruptor de dos extremos: **Embebido** a la izquierda (el valor
-por defecto) y **Redirección** a la derecha.
+Cada fila de la tabla **Medios de pago** tiene su **Modo**, un interruptor de dos
+extremos: **Embebido** a la izquierda (el valor por defecto) y **Redirección** a la
+derecha. Así puedes, por ejemplo, abrir la transferencia simplificada dentro de la tienda
+y mandar el QR al sitio de Khipu.
 
 - **Embebido** abre Khipu dentro de tu tienda, en una ventana sobre la página de pago.
 - **Redirección** lleva al comprador al sitio de Khipu.
@@ -153,9 +165,7 @@ Dos cosas que conviene saber:
 
 - **Embebido vale para la transferencia simplificada y para el pago por QR** (LigoPay o
   NAVE). La transferencia normal siempre redirige al sitio de Khipu.
-- El interruptor **se puede mover si tu cuenta tiene al menos uno de esos medios**
-  (transferencia simplificada, LigoPay o NAVE). Con solo transferencia normal queda atenuado
-  y fijo en Redirección. Que las casillas de esos medios estén marcadas o no, no influye.
+- La fila de la transferencia normal no tiene interruptor: dice «Siempre redirige».
 
 Si el modo embebido no logra cargar en 10 segundos, el comprador pasa al sitio de Khipu. Si
 el pago embebido termina en error (incluido el abandono, cuando Khipu Web lo informa
@@ -293,6 +303,11 @@ Después de actualizar:
   descripción si quieres otros distintos de `Khipu` y `Paga con tu banco`, y revisa los
   medios marcados (por defecto se ofrecen todos los de tu cuenta). El modo de pago por
   defecto es Embebido.
+- **Al actualizar a la 4.5.3 no tienes que hacer nada:** la tabla **Medios de pago** se
+  arma con tu configuración y el checkout queda igual. Cada fila toma el nombre que se
+  veía («{tu título} - {Medio}», aunque pase de 60 caracteres), tu descripción y tu modo de
+  pago, y quedan activos los mismos medios. Un medio que todavía no habías revisado sigue
+  como «Nuevo» y apagado. Desde ahí, cambia lo que quieras fila por fila.
 - **Al actualizar a la 4.5.2 no tienes que hacer nada con los medios:** los que tu tienda
   ofrece hoy se siguen ofreciendo. Desde ahí, un medio que Khipu habilite en tu cuenta
   queda oculto hasta que lo marques (ver [Medios nuevos en tu cuenta](#medios-nuevos-en-tu-cuenta)).
@@ -337,6 +352,8 @@ a propósito. Los pedidos ya pagados tampoco se ven afectados.
 | **Ningún** medio de pago aparece en el checkout, ni Khipu ni los demás | El país de la dirección del cliente no está habilitado para los módulos de pago. PrestaShop los filtra por país antes de consultarlos | **Módulos → Pagos → Restricciones por país**: marca los países desde los que vendes. Es configuración de la tienda, no del módulo |
 | Falta una fila, por ejemplo «Khipu - LigoPay», «Khipu - Pago por QR» o «Khipu - Transferencia simplificada» | Tu cuenta no tiene ese medio habilitado, la casilla está desmarcada en el módulo, o Khipu lo habilitó hace poco y todavía no lo revisaste (casilla «Nuevo»). En soles, además, LigoPay no se ofrece si el total del carro supera 500 soles, y la transferencia normal no se ofrece con 500 soles o menos | Revisa **Medios de pago a mostrar**: si la casilla dice **«Nuevo»**, márcala y guarda; si no aparece, pide a **soporte@khipu.com** que habiliten el medio en tu cuenta |
 | El interruptor de **Modo de pago** no se mueve (queda en Redirección) | Tu cuenta solo tiene transferencia normal, y el modo embebido existe para la transferencia simplificada y el pago por QR (LigoPay o NAVE) | Nada que hacer, o pide habilitar uno de esos medios a **soporte@khipu.com** |
+| Aviso rojo **«Khipu está deshabilitado en tu checkout»** en el administrador, y un correo con el mismo título | La API de Khipu rechazó tu **API Key** (venció, se revocó o no es de tu cuenta). Mientras tanto Khipu no aparece en el checkout; el módulo sigue habilitado | Crea o revisa la API Key en tu cuenta Khipu, pégala en la configuración del módulo y guarda. Khipu vuelve solo en cuanto la API la acepte (el módulo la vuelve a probar cada 5 minutos durante la primera hora y después cada hora) |
+| Aviso amarillo **«Revisa la Llave secreta de Khipu»** en el administrador | Las últimas notificaciones de pago llegaron con una firma que no coincide con tu **Llave secreta**. Los pedidos pagados pueden quedar en *Esperando pago Khipu* | Copia de nuevo la Llave secreta de tu cuenta de cobrador de Khipu (sin espacios) y guarda. No es la API Key: son dos datos distintos |
 | El cliente pagó pero el pedido sigue en *Esperando pago Khipu* | Tu servidor no recibió o no validó la notificación de Khipu | Verifica que la tienda sea alcanzable por HTTPS desde Internet y que la **Llave secreta** sea exactamente la de tu cuenta (sin espacios) |
 | «Error de conexión con khipu» al ir a pagar | cURL deshabilitado, salida a Internet bloqueada, o API Key inválida | Habilita cURL, permite la salida hacia `payment-api.khipu.com` y revisa la API Key |
 | Pedidos vencidos que no se cancelan solos | La cancelación corre cuando alguien llega al checkout. Si Khipu no responde por un pedido, ese pedido se salta, los demás se siguen revisando y la revisión se pausa 5 minutos | Espera a la siguiente visita al checkout, o cancela el pedido a mano |

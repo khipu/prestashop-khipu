@@ -95,6 +95,49 @@ class KhipuMethods
     );
 
     /**
+     * País de los íconos por moneda (ver iconCountry()).
+     *
+     * @var array
+     */
+    private static $iconCountries = array(
+        'CLP' => 'cl',
+        'PEN' => 'pe',
+        'ARS' => 'ar',
+    );
+
+    /**
+     * Íconos del checkout por medio y país (diseño, 2026-12; SVG de 80x24).
+     * '*' vale para cualquier país.
+     *
+     * @var array
+     */
+    private static $icons = array(
+        'SIMPLIFIED_TRANSFER' => array(
+            'cl' => 'khipu-tef-simplificada-cl.svg',
+        ),
+        'REGULAR_TRANSFER' => array(
+            'cl' => 'khipu-tef-manual-cl.svg',
+            'pe' => 'khipu-tef-manual-pe.svg',
+            'ar' => 'khipu-tef-manual-ar.svg',
+        ),
+        'LIGOPAY' => array('*' => 'khipu-qr-pe.svg'),
+        'NAVE' => array('*' => 'khipu-qr-ar.svg'),
+    );
+
+    /**
+     * Íconos anteriores, para un medio o país sin ícono nuevo. El de la
+     * simplificada es khipu-transferencia-simplificada.png (150x50) dentro de un
+     * SVG de 72x24: la misma altura que los nuevos (24 px), ancho proporcional.
+     * El tema muestra el logo a su tamaño natural y el módulo no carga CSS en
+     * el checkout.
+     *
+     * @var array
+     */
+    private static $legacyIcons = array(
+        'SIMPLIFIED_TRANSFER' => 'khipu-transferencia-simplificada-24.svg',
+    );
+
+    /**
      * Etiqueta del medio. Un id que el módulo no conoce se muestra con el id
      * legible ("ALGUN_MEDIO" -> "Algun medio"), para que aparezca en el panel.
      *
@@ -294,6 +337,50 @@ class KhipuMethods
     public static function opensInKhipuWeb($methodId)
     {
         return is_string($methodId) && in_array($methodId, self::$khipuWeb, true);
+    }
+
+    /**
+     * País de los íconos del checkout según la moneda del carro: CLP→cl,
+     * PEN→pe, ARS→ar. Otra moneda (o ninguna) usa los de Chile: es un supuesto,
+     * no una regla de Khipu.
+     *
+     * @param mixed $currencyIso
+     *
+     * @return string
+     */
+    public static function iconCountry($currencyIso)
+    {
+        $iso = is_string($currencyIso) ? strtoupper(trim($currencyIso)) : '';
+
+        return isset(self::$iconCountries[$iso]) ? self::$iconCountries[$iso] : 'cl';
+    }
+
+    /**
+     * Ícono de la fila del checkout (archivo de views/img/), por medio y país
+     * (ver iconCountry()). Un medio o un país sin ícono propio en $icons cae al
+     * ícono antiguo del medio, si tiene ($legacyIcons); si no, null (sin ícono).
+     * La transferencia simplificada solo tiene ícono propio en Chile; en Perú
+     * y Argentina usa el anterior.
+     *
+     * @param mixed $methodId
+     * @param mixed $currencyIso moneda del carro
+     *
+     * @return string|null
+     */
+    public static function icon($methodId, $currencyIso)
+    {
+        if (!is_string($methodId)) {
+            return null;
+        }
+        $country = self::iconCountry($currencyIso);
+        if (isset(self::$icons[$methodId][$country])) {
+            return self::$icons[$methodId][$country];
+        }
+        if (isset(self::$icons[$methodId]['*'])) {
+            return self::$icons[$methodId]['*'];
+        }
+
+        return isset(self::$legacyIcons[$methodId]) ? self::$legacyIcons[$methodId] : null;
     }
 
     /**

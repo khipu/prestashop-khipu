@@ -23,8 +23,7 @@ class KhipuPaymentValidateModuleFrontController extends ModuleFrontController
 
     public function initContent()
     {
-        $this->display_column_left = false;
-        $this->display_column_right = false;
+        KhipuCompat::hideColumns($this);
 
         parent::initContent();
 
@@ -62,6 +61,20 @@ class KhipuPaymentValidateModuleFrontController extends ModuleFrontController
             // Se comprueba cada pedido y no solo el primero de la colección.
             foreach ($orders as $order) {
                 if (!KhipuCheckoutController::belongsToVisitor($order, $this->context)) {
+                    Tools::redirect(Context::getContext()->link->getPageLink('index', true));
+
+                    return;
+                }
+            }
+
+            // Además de la sesión, la URL de cancelación lleva un token del
+            // pedido: un enlace armado solo con la referencia no cancela nada.
+            // Los pedidos cuyo cobro se creó antes de que existiera el token
+            // se aceptan sin él.
+            $tokenSince = Configuration::getGlobalValue(KhipuCheckoutController::CANCEL_TOKEN_SINCE);
+            foreach ($orders as $order) {
+                $expected = KhipuEmbeddedRules::cancelToken(_COOKIE_KEY_, (string)$order->reference);
+                if (!KhipuEmbeddedRules::cancelReturnAllowed($tokenSince, (string)$order->date_add, $expected, Tools::getValue('cancel_token'))) {
                     Tools::redirect(Context::getContext()->link->getPageLink('index', true));
 
                     return;
@@ -155,7 +168,12 @@ class KhipuPaymentValidateModuleFrontController extends ModuleFrontController
                 }
 
                 $this->redirectToConfirmation($orders[0], $customer, $cart_id);
+
+                return;
             }
+
+            // Sin `return` (o con otro valor) no hay nada que mostrar.
+            Tools::redirect(Context::getContext()->link->getPageLink('index', true));
         }
     }
 

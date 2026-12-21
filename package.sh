@@ -19,6 +19,15 @@ if ! git diff --quiet HEAD --; then
     exit 1
 fi
 
+# Un archivo nuevo sin agregar tampoco entra al zip (lo ignorado por
+# .gitignore no cuenta).
+untracked="$(git ls-files --others --exclude-standard)"
+if [ -n "$untracked" ]; then
+    echo "Hay archivos sin versionar: agrégalos y haz commit, o bórralos, antes de empaquetar." >&2
+    echo "$untracked" >&2
+    exit 1
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 

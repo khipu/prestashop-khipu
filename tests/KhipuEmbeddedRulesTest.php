@@ -514,4 +514,51 @@ class KhipuEmbeddedRulesTest extends TestCase
     {
         $this->assertSame(array(4, false), $this->sweep(array('canceled', 'keep', 'keep_paid', 'not_open')));
     }
+
+    // --- El pago confirmado tiene que traer el monto y la moneda del pedido ---
+
+    public function testElPagoConfirmadoTieneQueCalzarConElPedido()
+    {
+        $p = array('transaction_id' => 'ABCDEF', 'status' => 'done', 'amount' => '15000.0000', 'currency' => 'CLP');
+        $this->assertTrue(KhipuEmbeddedRules::paymentMatchesOrder($p, 15000.0, 'CLP', 0));
+        $this->assertTrue(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => 10.5, 'currency' => 'pen'), 10.50, 'PEN', 2));
+        // Otro monto, otra moneda, o sin el dato: no calza.
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => '1.0000', 'currency' => 'CLP'), 15000.0, 'CLP', 0));
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => '15000', 'currency' => 'PEN'), 15000.0, 'CLP', 0));
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => '15000'), 15000.0, 'CLP', 0));
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('currency' => 'CLP'), 15000.0, 'CLP', 0));
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => 'x', 'currency' => 'CLP'), 15000.0, 'CLP', 0));
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => '15000', 'currency' => array('CLP')), 15000.0, 'CLP', 0));
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => '15000', 'currency' => ''), 15000.0, '', 0));
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(null, 15000.0, 'CLP', 0));
+        // Con decimales, la diferencia de un céntimo cuenta.
+        $this->assertFalse(KhipuEmbeddedRules::paymentMatchesOrder(array('amount' => '10.49', 'currency' => 'PEN'), 10.50, 'PEN', 2));
+
+        // El otro camino usa la misma regla.
+        $this->assertSame('paid', KhipuEmbeddedRules::otherPaymentVerdict(200, $p, 'ABCDEF', 15000.0, 'CLP', 0));
+        $this->assertSame('reject', KhipuEmbeddedRules::otherPaymentVerdict(200, array('amount' => '1') + $p, 'ABCDEF', 15000.0, 'CLP', 0));
+    }
+
+    public function testLaNotaDelPagoQueNoCalzaSoloLlevaDatosDelPagoYDelPedido()
+    {
+        $note = KhipuEmbeddedRules::paymentMismatchNote('abc123', array('amount' => '1.0000', 'currency' => 'clp'), 15000.0, 'CLP', 0);
+        $this->assertSame('Khipu: el pago abc123 figura pagado en Khipu por 1 CLP, y el pedido es por 15000 CLP. El pedido no se marcó como pagado; hay que revisarlo a mano.', $note);
+        $bad = KhipuEmbeddedRules::paymentMismatchNote('<b>', array('amount' => 'x', 'currency' => '<script>'), 10.5, 'PEN', 2);
+        $this->assertStringNotContainsString('<', $bad);
+        $this->assertStringContainsString('(sin monto) (sin moneda)', $bad);
+        $this->assertStringContainsString('10.50 PEN', $bad);
+    }
+
+    public function testLaNotificacionComparaMontoYMonedaAntesDeMarcar()
+    {
+        $postback = file_get_contents(dirname(__FILE__) . '/../KhipuPostBack.php');
+        $check = strpos($postback, "!KhipuEmbeddedRules::paymentMatchesOrder(\$payment, \$orderTotal, (string)\$currency->iso_code, \$precision)");
+        $this->assertNotFalse($check);
+        // Antes de tocar el estado del pedido.
+        $this->assertLessThan(strpos($postback, "\$order->setCurrentState((int)Configuration::get('PS_OS_PAYMENT'))"), $check);
+        $reject = substr($postback, strpos($postback, 'private function rejectMismatch('), 900);
+        $this->assertStringContainsString('if ($module && !$this->hasNote($order, $note)) {', $reject);
+        $this->assertStringContainsString("return array(400, 'Notification rejected [Payment amount or currency does not match order '", $reject);
+        $this->assertStringNotContainsString('setCurrentState', $reject);
+    }
 }
