@@ -10,6 +10,7 @@
 // Las clases del módulo NO se autoloadean. `Module::getInstanceByName()` que
 // hace ModuleAdminController las cargaría de rebote al incluir khipupayment.php,
 // pero depender de ese efecto colateral es frágil: se piden explícitamente.
+require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuCompat.php';
 require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuApi.php';
 require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuRefundRules.php';
 require_once _PS_MODULE_DIR_ . 'khipupayment/classes/KhipuRefundService.php';
@@ -33,6 +34,17 @@ class AdminKhipuRefundController extends ModuleAdminController
         Tools::redirectAdmin($this->context->link->getAdminLink('AdminOrders'));
     }
 
+    /**
+     * La API Key de la tienda del pedido (en multitienda puede no ser la del
+     * contexto en que trabaja el empleado).
+     *
+     * @return string
+     */
+    private static function apiKeyOf(Order $order)
+    {
+        return (string) Configuration::get('KHIPU_API_KEY', null, null, (int) $order->id_shop);
+    }
+
     public function postProcess()
     {
         if (!Tools::isSubmit('submitKhipuRefund')) {
@@ -44,6 +56,14 @@ class AdminKhipuRefundController extends ModuleAdminController
 
         if (!Validate::isLoadedObject($order)) {
             $this->errors[] = $this->l('Pedido no encontrado.');
+
+            return false;
+        }
+
+        // Solo pedidos de este módulo: el de otro medio de pago no tiene un
+        // pago de Khipu que reversar.
+        if ('khipupayment' !== (string) $order->module) {
+            $this->redirectToOrder($idOrder, 'error', $this->l('Este pedido no tiene un pago de Khipu asociado.'));
 
             return false;
         }
@@ -82,7 +102,9 @@ class AdminKhipuRefundController extends ModuleAdminController
             return false;
         }
         $type = $rawType;
+        // El monto que se valida es el mismo que se envía: sin espacios sobrantes.
         $amount = Tools::getValue('amount');
+        $amount = is_string($amount) ? trim($amount) : $amount;
 
         $remaining = KhipuRefund::getRemainingForOrder($idOrder, $paymentRow['amount']);
 
@@ -98,7 +120,7 @@ class AdminKhipuRefundController extends ModuleAdminController
         // reversar un pago arbitrario manipulando un campo oculto.
         $paymentId = (string) $paymentRow['transaction_id'];
 
-        $service = new KhipuRefundService(Configuration::get('KHIPU_API_KEY'));
+        $service = new KhipuRefundService(self::apiKeyOf($order));
         $result = $service->refund($paymentId, $type, $amount);
 
         if (!$result['ok']) {
@@ -193,7 +215,8 @@ class AdminKhipuRefundController extends ModuleAdminController
              WHERE `name` = \'' . pSQL($name) . '\' AND `value` = \'' . pSQL($nonce) . '\''
         );
 
-        $claimed = (1 === (int) $db->Affected_Rows());
+        // Más de una fila con ese nombre también cuenta: el DELETE es uno solo.
+        $claimed = ((int) $db->Affected_Rows() > 0);
 
         if ($claimed) {
             // El DELETE crudo esquiva la caché estática de Configuration, que
@@ -233,7 +256,7 @@ class AdminKhipuRefundController extends ModuleAdminController
         $fallback = $this->l('Causas posibles: este pago ya fue reversado por completo, fue reversado por otro medio, o pasaron más de 180 días desde su conciliación.');
 
         try {
-            $service = new KhipuRefundService(Configuration::get('KHIPU_API_KEY'));
+            $service = new KhipuRefundService(self::apiKeyOf($order));
             $payment = $service->getPayment($paymentId);
 
             if (empty($payment['ok']) || !isset($payment['data']['status_detail'])) {
@@ -296,7 +319,7 @@ class AdminKhipuRefundController extends ModuleAdminController
         // resultado desconocido.
         $refundState = KhipuRefundRules::REFUNDS_UNKNOWN;
         try {
-            $paymentService = new KhipuRefundService(Configuration::get('KHIPU_API_KEY'));
+            $paymentService = new KhipuRefundService(self::apiKeyOf($order));
             $paymentResult = $paymentService->getPayment($paymentId);
             if ($paymentResult['ok']) {
                 $statusDetail = isset($paymentResult['data']['status_detail']) ? $paymentResult['data']['status_detail'] : null;
@@ -488,7 +511,7 @@ class AdminKhipuRefundController extends ModuleAdminController
      * La nota es el registro permanente y se lee meses después, cuando nadie
      * recuerda si "50" eran pesos o miles.
      *
-     * `Tools::displayPrice()` necesita el contenedor de Symfony y revienta con
+     * El formato de precios del core necesita el contenedor de Symfony y revienta con
      * ContainerNotFoundException donde no lo hay. Acá corre dentro de un
      * controlador de admin, así que lo hay — pero esto se llama desde la rama
      * de éxito, con la plata ya movida: si algún día cambia el contexto, más
@@ -501,7 +524,7 @@ class AdminKhipuRefundController extends ModuleAdminController
     private function formatAmount(Order $order, $amount)
     {
         try {
-            return Tools::displayPrice((float) $amount, new Currency((int) $order->id_currency));
+            return KhipuCompat::displayPrice((float) $amount, new Currency((int) $order->id_currency));
         } catch (Throwable $e) {
             return sprintf('%s %s', rtrim(rtrim(number_format((float) $amount, 4, '.', ''), '0'), '.'), Currency::getIsoCodeById((int) $order->id_currency));
         }
@@ -675,6 +698,7 @@ class AdminKhipuRefundController extends ModuleAdminController
         }
 
         $this->context->cookie->__set('khipu_refund_notice', json_encode(array(
+            'id_order' => (int) $idOrder,
             'status' => $status,
             'text' => $text,
             'recharge_url' => $rechargeUrl,

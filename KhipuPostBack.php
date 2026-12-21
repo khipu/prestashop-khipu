@@ -18,16 +18,24 @@
 require_once dirname(__FILE__) . '/classes/KhipuApi.php';
 require_once dirname(__FILE__) . '/classes/KhipuRefund.php';
 require_once dirname(__FILE__) . '/classes/KhipuEmbeddedRules.php';
+require_once dirname(__FILE__) . '/classes/KhipuAlerts.php';
 
 class KhipuPostback
 {
     public function init()
     {
-        define('_PS_ADMIN_DIR_', getcwd());
+        if (!defined('_PS_ADMIN_DIR_')) {
+            define('_PS_ADMIN_DIR_', getcwd());
+        }
 
         // Load Presta Configuration
         Configuration::loadConfiguration();
         Context::getContext()->link = new Link();
+
+        // Este script no carga el módulo: el observador de la API se
+        // registra acá para que un rechazo de la API key al confirmar el pago
+        // también deje la marca.
+        KhipuAlerts::register();
 
         // Handle the postback
         $this->handlePOST();
@@ -41,7 +49,7 @@ class KhipuPostback
 
     private function handlePOST()
     {
-        http_response_code(400);
+        KhipuHttp::sendStatus(400);
 
         $secret = Configuration::get('KHIPU_SECRETCODE');
         $raw_post = file_get_contents('php://input');
@@ -51,8 +59,19 @@ class KhipuPostback
         $signature = isset($_SERVER['HTTP_X_KHIPU_SIGNATURE']) ? (string)$_SERVER['HTTP_X_KHIPU_SIGNATURE'] : '';
 
         if (!$this->verifySignature($raw_post, $signature, $secret)) {
+            // Una firma con forma de Khipu que no calza con la Llave
+            // cuenta para el aviso del admin solo si la notificación es de un
+            // pago real de la tienda (sondas, basura y cuerpos inventados no cuentan).
+            if ('' !== (string)$secret && KhipuAlertRules::isWellFormedSignature($signature, time())
+                && KhipuAlerts::canCountSignatureMismatch()
+                && $this->isNotificationOfPaidPayment($raw_post)
+            ) {
+                KhipuAlerts::recordSignatureMismatch();
+            }
+            KhipuHttp::sendStatus(401);
             exit('Invalid signature');
         }
+        KhipuAlerts::recordSignatureMatch();
 
         $paymentResponse = json_decode($raw_post, true);
 
@@ -95,18 +114,88 @@ class KhipuPostback
         $db = Db::getInstance();
 
         if (1 !== (int)$db->getValue('SELECT GET_LOCK(\'' . pSQL($lock) . '\', ' . self::LOCK_TIMEOUT . ')', false)) {
-            http_response_code(500);
+            KhipuHttp::sendStatus(500);
             exit('Notification already being processed');
         }
 
         try {
             list($code, $body) = $this->processNotification($idOrder, $paymentResponse);
+        } catch (Exception $e) {
+            list($code, $body) = $this->processingFailed($idOrder, $e);
+        } catch (Throwable $e) {
+            // Un Error de PHP (por ejemplo, en el hook de otro módulo al cambiar
+            // el estado) no es una Exception: también se responde 500, para que
+            // Khipu reintente la notificación.
+            list($code, $body) = $this->processingFailed($idOrder, $e);
         } finally {
             $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($lock) . '\')', false);
         }
 
-        http_response_code($code);
+        KhipuHttp::sendStatus($code);
         exit($body);
+    }
+
+    /**
+     * El registro del pago se cortó con un error: 500 y una línea en el log.
+     * El código se fija antes del log, que también puede fallar.
+     *
+     * @param int                 $idOrder
+     * @param Exception|Throwable $e
+     *
+     * @return array array(código HTTP, cuerpo de la respuesta)
+     */
+    private function processingFailed($idOrder, $e)
+    {
+        KhipuHttp::sendStatus(500);
+        try {
+            PrestaShopLogger::addLog(
+                'Khipu: el registro del pago se interrumpió (' . get_class($e) . ': ' . $e->getMessage()
+                    . '); se respondió 500 para que Khipu reintente la notificación.',
+                3, null, 'Order', (int)$idOrder, true
+            );
+        } catch (Exception $logError) {
+        } catch (Throwable $logError) {
+        }
+
+        return array(500, 'Could not record payment');
+    }
+
+    /**
+     * ¿El cuerpo de una notificación cuya firma no calzó es de un pago real de
+     * la tienda? Tiene que nombrar un pedido de Khipu, traer el payment_id
+     * guardado en ese pedido y Khipu tiene que confirmar, con la API key de la
+     * tienda, que ese pago está pagado. No toca el pedido. Ante cualquier
+     * duda o error, no.
+     *
+     * @param string $raw_post
+     *
+     * @return bool
+     */
+    private function isNotificationOfPaidPayment($raw_post)
+    {
+        try {
+            $notified = KhipuAlertRules::notifiedPayment($raw_post);
+            if (null === $notified) {
+                return false;
+            }
+            $orders = Order::getByReference($notified['reference']);
+            if (1 !== count($orders) || 'khipupayment' !== (string)$orders[0]->module) {
+                return false;
+            }
+            $module = Module::getInstanceByName('khipupayment');
+            $stored = $module ? $module->rememberedPaymentId($orders[0]) : null;
+            if (!KhipuAlertRules::isStoredPaymentId($notified['payment_id'], $stored)) {
+                return false;
+            }
+            $api = new KhipuApi(Configuration::get('KHIPU_API_KEY'));
+
+            return KhipuEmbeddedRules::isPaidPaymentOf(
+                (string)$orders[0]->reference,
+                $api->getPayment($notified['payment_id'])
+            );
+        } catch (Exception $e) {
+            return false;
+        }
     }
 
     /**
@@ -177,10 +266,16 @@ class KhipuPostback
                     . $order->reference . ' and could not be confirmed]');
             }
         } else {
-            $verdict = KhipuEmbeddedRules::notificationVerdict(
-                $api->getPayment($paymentId),
-                (string)$order->reference
-            );
+            $payment = $api->getPayment($paymentId);
+            $verdict = KhipuEmbeddedRules::notificationVerdict($payment, (string)$order->reference);
+
+            // Pagado, pero Khipu informa otro monto u otra moneda que los del
+            // pedido: no se marca. Queda una nota para el comercio (una sola,
+            // aunque la notificación se repita) y una línea en el log.
+            if ('paid' === $verdict
+                && !KhipuEmbeddedRules::paymentMatchesOrder($payment, $orderTotal, (string)$currency->iso_code, $precision)) {
+                return $this->rejectMismatch($order, $module, $paymentId, $payment, $orderTotal, $currency, $precision);
+            }
         }
 
         if ('retry' === $verdict) {
@@ -209,7 +304,7 @@ class KhipuPostback
                 return $this->keepCanceledOrder($order, $module, $paymentId, $paymentResponse, $currency, $precision);
             }
         } catch (Exception $e) {
-            http_response_code(500);
+            KhipuHttp::sendStatus(500);
 
             return array(500, 'Could not record payment');
         }
@@ -253,6 +348,9 @@ class KhipuPostback
         } catch (Exception $e) {
             $stored = false;
             $error = $e->getMessage();
+        } catch (Throwable $e) {
+            $stored = false;
+            $error = get_class($e) . ': ' . $e->getMessage();
         }
 
         // Solo la primera vez: un reintento de Khipu encuentra el payment_id
@@ -265,7 +363,7 @@ class KhipuPostback
         if (!$stored) {
             // Antes del log: si la base está caída, el log también lanza, y
             // PHP conserva este código en vez de volver al 400.
-            http_response_code(500);
+            KhipuHttp::sendStatus(500);
             PrestaShopLogger::addLog(
                 'Khipu: no se pudo registrar el pago del pedido ' . $order->reference
                     . ($error ? ' (' . $error . ')' : '')
@@ -370,6 +468,27 @@ class KhipuPostback
      *
      * @return array array(código HTTP, cuerpo de la respuesta)
      */
+    /**
+     * El pago está hecho, pero no por el monto y la moneda del pedido.
+     *
+     * @return array array(código HTTP, cuerpo)
+     */
+    private function rejectMismatch(Order $order, $module, $paymentId, $payment, $orderTotal, $currency, $precision)
+    {
+        $note = KhipuEmbeddedRules::paymentMismatchNote($paymentId, $payment, $orderTotal, (string)$currency->iso_code, $precision);
+
+        try {
+            if ($module && !$this->hasNote($order, $note)) {
+                $module->addPrivateNote($order, $note);
+                PrestaShopLogger::addLog($note, 3, null, 'Order', (int)$order->id, true);
+            }
+        } catch (Exception $e) {
+        } catch (Throwable $e) {
+        }
+
+        return array(400, 'Notification rejected [Payment amount or currency does not match order ' . $order->reference . ']');
+    }
+
     private function keepCanceledOrder(Order $order, $module, $paymentId, array $paymentResponse, $currency, $precision)
     {
         $note = KhipuEmbeddedRules::canceledOrderPaidNote(
@@ -390,7 +509,7 @@ class KhipuPostback
         // addPrivateNote() no lanza si falla: sin la nota el comercio no se
         // entera, así que se pide reintento.
         if (!$this->hasNote($order, $note)) {
-            http_response_code(500);
+            KhipuHttp::sendStatus(500);
             PrestaShopLogger::addLog(
                 'Khipu: no se pudo guardar la nota del pago ' . $paymentId . ' del pedido cancelado '
                     . $order->reference . '; se respondió 500 para que Khipu reintente.',
@@ -399,6 +518,11 @@ class KhipuPostback
 
             return array(500, 'Could not record payment');
         }
+
+        // La nota sola puede pasar inadvertida. El correo sale una sola
+        // vez, como la nota: una notificación repetida vuelve antes, en hasNote().
+        // Va antes del log: si el log falla, el correo ya salió.
+        $this->mailCanceledOrderPaid($order, $module, $paymentId, $paymentResponse, $currency, $precision);
 
         PrestaShopLogger::addLog(
             'Khipu: llegó el pago confirmado del cobro ' . $paymentId . ' para el pedido ' . $order->reference
@@ -423,6 +547,55 @@ class KhipuPostback
                 . ' AND `private` = 1 AND `message` = \'' . pSQL($note) . '\'',
             false
         );
+    }
+
+    /**
+     * Correo al email de la tienda del pedido por un pago que llegó con
+     * el pedido ya cancelado. Sin datos del comprador. Un fallo no cambia nada
+     * más: queda en el log y Khipu recibe igual el 200 (reintentar la
+     * notificación no mandaría el correo, porque la nota ya está).
+     */
+    private function mailCanceledOrderPaid(Order $order, $module, $paymentId, array $paymentResponse, $currency, $precision)
+    {
+        try {
+            $idShop = (int)$order->id_shop;
+            $to = (string)Configuration::get('PS_SHOP_EMAIL', null, null, $idShop);
+            if (!$module || !Validate::isEmail($to)) {
+                throw new Exception('la tienda no tiene un email válido');
+            }
+
+            $idLang = (int)Configuration::get('PS_LANG_DEFAULT', null, null, $idShop);
+            $mail = KhipuEmbeddedRules::canceledOrderPaidMail(
+                (string)$order->reference,
+                $paymentId,
+                $paymentResponse['amount'],
+                (string)$currency->iso_code,
+                $precision,
+                (string)Language::getIsoById($idLang)
+            );
+
+            $sent = Mail::Send(
+                $idLang,
+                $mail['template'],
+                $mail['subject'],
+                $mail['vars'],
+                $to,
+                (string)Configuration::get('PS_SHOP_NAME', null, null, $idShop),
+                null, null, null, null,
+                _PS_MODULE_DIR_ . $module->name . '/mails/',
+                false,
+                $idShop
+            );
+            if (!$sent) {
+                throw new Exception('Mail::Send devolvió false');
+            }
+        } catch (Throwable $e) {
+            PrestaShopLogger::addLog(
+                'Khipu: no se pudo enviar el correo del pago ' . $paymentId . ' al pedido cancelado '
+                    . $order->reference . ': ' . $e->getMessage(),
+                3, null, 'Order', (int)$order->id, true
+            );
+        }
     }
 
     /**
@@ -560,7 +733,7 @@ class KhipuPostback
      * Verifica la cabecera `X-Khipu-Signature`, de la forma `t=<ts>,s=<firma>`.
      *
      * Cada parte se valida por separado: una cabecera ausente, a medias o con
-     * basura tiene que terminar en el 400 de «firma inválida». Antes,
+     * basura tiene que terminar en el 401 de «firma inválida». Antes,
      * $t_value/$s_value podían quedar sin asignar y hash_equals(string, null)
      * lanzaba un TypeError en PHP 8 — un 500 que le decía a quien sondeaba que
      * había llegado más lejos que el resto.
@@ -575,22 +748,11 @@ class KhipuPostback
             return false;
         }
 
-        $t_value = '';
-        $s_value = '';
-
-        foreach (explode(',', (string)$signature, 2) as $part) {
-            $pair = explode('=', $part, 2);
-
-            if (count($pair) !== 2) {
-                continue;
-            }
-
-            if ($pair[0] === 't') {
-                $t_value = $pair[1];
-            } elseif ($pair[0] === 's') {
-                $s_value = $pair[1];
-            }
-        }
+        // El mismo lector de la cabecera que decide si tiene forma de Khipu:
+        // tolera espacios y campos adicionales.
+        $parts = KhipuAlertRules::signatureParts($signature);
+        $t_value = $parts['t'];
+        $s_value = $parts['s'];
 
         if ('' === $t_value || '' === $s_value) {
             return false;

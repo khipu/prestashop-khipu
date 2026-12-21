@@ -88,4 +88,48 @@ class KhipuHttp
             );
         };
     }
+
+    /**
+     * Línea de estado HTTP. Con PHP-FPM o CGI, http_response_code() no
+     * reemplaza una línea de estado que otro haya enviado antes (a Khipu le
+     * llegaría 200): header() con la línea sí.
+     *
+     * @return string
+     */
+    public static function statusLine($protocol, $code)
+    {
+        $reasons = array(
+            200 => 'OK', 400 => 'Bad Request', 401 => 'Unauthorized', 403 => 'Forbidden',
+            404 => 'Not Found', 409 => 'Conflict', 422 => 'Unprocessable Entity',
+            500 => 'Internal Server Error', 503 => 'Service Unavailable',
+        );
+        $protocol = (is_string($protocol) && preg_match('#^HTTP/\d(\.\d)?$#', $protocol)) ? $protocol : 'HTTP/1.1';
+        $code = (int) $code;
+
+        return rtrim($protocol . ' ' . $code . ' ' . (isset($reasons[$code]) ? $reasons[$code] : ''));
+    }
+
+    /**
+     * Fija el código HTTP de la respuesta con la línea de estado.
+     * Con PHP-FPM o CGI, http_response_code() no reemplaza una línea de estado
+     * enviada antes con header() (a Khipu le llegaría 200 en vez del rechazo,
+     * y no reintentaría); desde PHP 8.5 además avisa.
+     * Si la salida ya empezó no se puede: queda en el log.
+     *
+     * @param int $code
+     */
+    public static function sendStatus($code)
+    {
+        $file = '';
+        $line = 0;
+        if (headers_sent($file, $line)) {
+            if (class_exists('PrestaShopLogger')) {
+                PrestaShopLogger::addLog(sprintf('Khipu: no se pudo fijar HTTP %d porque la salida ya empezó en %s:%d.', (int) $code, $file, $line), 2, null, 'Module', 0, true);
+            }
+
+            return;
+        }
+        $protocol = isset($_SERVER['SERVER_PROTOCOL']) ? $_SERVER['SERVER_PROTOCOL'] : '';
+        header(self::statusLine($protocol, $code), true, (int) $code);
+    }
 }

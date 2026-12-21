@@ -159,6 +159,9 @@ class KhipuPaymentEmbeddedModuleFrontController extends ModuleFrontController
         if ($order instanceof Order) {
             $params['cartId'] = (int)$order->id_cart;
         }
+        if ('cancel' === $return) {
+            $params['cancel_token'] = KhipuEmbeddedRules::cancelToken(_COOKIE_KEY_, (string)$reference);
+        }
 
         return $this->context->link->getModuleLink($this->module->name, 'validate', $params, true);
     }
@@ -178,7 +181,7 @@ class KhipuPaymentEmbeddedModuleFrontController extends ModuleFrontController
         header('Cache-Control: no-store');
 
         if (!$ok) {
-            http_response_code(403);
+            KhipuHttp::sendStatus(403);
         }
 
         die(json_encode(array('ok' => (bool)$ok, 'redirect' => (string)$redirect)));

@@ -6,9 +6,9 @@ Khipu, qué persiste y cómo se desarrolla y empaqueta.
 Para instalar y operar el módulo, ver [manual-comercio.md](manual-comercio.md).
 
 - **Módulo:** `khipupayment`
-- **Versión:** 4.5.2 (fuente única: `classes/KhipuVersion.php`)
+- **Versión:** 4.5.3 (fuente única: `classes/KhipuVersion.php`)
 - **API de Khipu:** v3 (`https://payment-api.khipu.com/v3`)
-- **Compatibilidad:** PrestaShop 1.7 – 8.x, PHP 7.x/8.x, extensión cURL obligatoria
+- **Compatibilidad:** PrestaShop 1.7 – 8.x, PHP 7.1 o superior (7.x y 8.x), extensión cURL obligatoria
 
 ---
 
@@ -22,12 +22,13 @@ hooks y aporta controladores propios. Este módulo usa cuatro piezas de la plata
 | **Hooks** | `paymentOptions` (ofrecer medios de pago), `paymentReturn` (página de confirmación), `displayAdminOrderMainBottom` + `displayAdminOrder` (panel de reversa) |
 | **Front controllers** | `controllers/front/{simplified,manual,ligopay,nave,resume,embedded,validate}.php`, accesibles vía `getModuleLink()` |
 | **Admin controller** | `controllers/admin/AdminKhipuRefundController.php`, ejecuta la reversa |
-| **`Configuration`** | Almacén clave-valor donde viven credenciales, ajustes (título, descripción, modo, medios) y las cachés |
+| **`Configuration`** | Almacén clave-valor donde viven credenciales, ajustes (la tabla de medios) y las cachés |
 
 Fuera de ese marco hay **un punto de entrada directo**: `validate.php` en la raíz del
 módulo, que recibe la notificación de pago de Khipu. No es un controlador de PrestaShop
 —hace `require` de `config.inc.php` e `init.php` a mano— porque debe responder a un POST
-de servidor a servidor sin pasar por el front office.
+de servidor a servidor sin pasar por el front office. En PrestaShop 9 la notificación
+entra por el controlador `controllers/front/notify.php`, que ejecuta la misma lógica.
 
 ### Mapa de archivos
 
@@ -41,8 +42,11 @@ classes/
   KhipuVersion.php                    Versión del plugin y de la API; arma el User-Agent
   KhipuHttp.php                       Transporte cURL compartido (aquí viven los timeouts)
   KhipuApi.php                        Cliente de los endpoints de pago (checkout)
-  KhipuMethods.php                    Lógica pura de medios: etiquetas, título compuesto, selección, embebido
+  KhipuMethods.php                    Lógica pura de medios: etiquetas, orden, título compuesto, embebido
+  KhipuMethodsTable.php               Lógica pura de la tabla de medios (KHIPU_METHODS_TABLE)
   KhipuCredentials.php                Lógica pura de las credenciales enmascaradas del panel
+  KhipuAlertRules.php                 Lógica pura de los avisos: API Key rechazada, firmas que no calzan
+  KhipuAlerts.php                     Avisos guardados en Configuration, observador de KhipuApi, correo
   KhipuEmbeddedRules.php              Lógica pura del embebido: payment_id, URL https, cuándo se puede cancelar
   KhipuCheckoutController.php         Tronco común de los controladores de checkout
   KhipuRefund.php                     ObjectModel de la tabla khipu_refund + consultas
@@ -74,8 +78,9 @@ upgrade/upgrade-4.4.0.php             Migración para tiendas ya instaladas
 upgrade/upgrade-4.4.1.php             Sin cambios de esquema (existe porque se exige uno por versión)
 upgrade/upgrade-4.5.0.php             Sin cambios de esquema ni de hooks; los ajustes nuevos no se migran
 upgrade/upgrade-4.5.2.php             Sin cambios de esquema, hooks ni ajustes
+upgrade/upgrade-4.5.3.php             Arma la tabla de medios con la configuración anterior y registra los hooks de los avisos
 views/js/khipu-embedded.js            Cliente de Khipu Web (KWS) del pago embebido
-views/img/                            khipu-transferencia-normal.png, khipu-transferencia-simplificada.png
+views/img/                            Íconos del checkout por medio y país (khipu-tef-*-{cl,pe,ar}.svg, khipu-qr-{pe,ar}.svg) y los anteriores (khipu-transferencia-*.png)
 tests/                                PHPUnit sobre la lógica pura (no se empaqueta)
 package.sh                            Genera dist/khipupayment.zip
 ```
@@ -119,53 +124,60 @@ Checkout                         Módulo                            Khipu
      devuelve todos sus ids, sin repetir y en el orden de Khipu, **menos los excluidos**
      (lista fija en `KhipuMethods`, hoy solo `DIRECT_DEBIT`, que no sirve para pagar una
      compra). **Orden de visualización** (`KhipuMethods::sortForDisplay()`): `SIMPLIFIED_TRANSFER` primero, `REGULAR_TRANSFER` al final y el resto en medio, en el orden de Khipu; son dos reglas independientes. Esa lista es la del panel: un medio que el módulo no conoce aparece como
-     casilla. Para el checkout, `getVisibleMethodIds()` se queda además solo con los que
+     fila. Para el checkout, `getVisibleMethodIds()` se queda además solo con los que
      tienen controlador (`REGULAR_TRANSFER`, `SIMPLIFIED_TRANSFER`, `LIGOPAY`, `NAVE`): un medio sin
-     controlador puede estar marcado y no genera ninguna fila ni rompe nada;
-   - los medios revisados (`KHIPU_REVIEWED_METHODS`, ver abajo y §4);
-   - las casillas del panel (`KHIPU_ENABLED_METHODS`, ver §4).
+     controlador puede estar activo y no genera ninguna fila ni rompe nada;
+   - la tabla de medios (`KHIPU_METHODS_TABLE`, ver abajo y §4): fila activa y sin la marca
+     «nuevo» (`KhipuMethodsTable::activeIds()`).
 
-   **Medios revisados.** Un medio que la cuenta gana sin que el comercio lo haya visto en la
-   configuración no se ofrece (ni en el hook ni por la URL directa: la guarda de
-   `KhipuCheckoutController` usa la misma `getVisibleMethodIds()`) hasta que lo marque y
-   guarde. `KHIPU_REVIEWED_METHODS` guarda los ids que el comercio tuvo a la vista al
-   guardar el panel; nunca se achica. Reglas (`KhipuMethods::reviewedIds()`, `isNew()`,
-   `mergeReviewed()`, `selectionToSave()`, y `KhipuPayment::getReviewedMethodIds()`):
-   - **Sin lista** (tienda que viene de 4.5.0 o antes, instalación nueva, cambio de
-     credenciales, o JSON corrupto): la primera vez que `getAccountMethods()` devuelve una
-     lista (respuesta buena o `last_good`) se guardan como revisados todos los medios que la
-     cuenta tiene en ese momento. Son los que la tienda ya ofrecía con «ausente = todos», así
-     que nada cambia al actualizar. Sin lista de la cuenta no se escribe nada. No hace falta
-     script: `upgrade-4.5.2.php` sigue vacío.
-   - **Medio nuevo** (en la cuenta y no revisado): oculto en el checkout; en el panel,
-     desmarcado con la etiqueta «Nuevo». `KHIPU_ENABLED_METHODS` ausente pasa a significar
-     «todos los revisados».
-   - **Guardar el panel**: revisados += lo que el formulario mostró (`shownMethods[]`,
-     limitado a la cuenta); habilitados = lo marcado entre lo mostrado + lo que ya estaba
-     habilitado y no se mostró. Un medio que llegó después de abrir la página sigue nuevo
-     aunque el POST lo traiga marcado. Un POST sin `shownMethods` (página abierta antes de
-     actualizar) no cambia nada.
-   - **Desaparece y vuelve**: queda como el comercio lo dejó (revisados no se achica y la
-     selección conserva lo habilitado que no se mostró).
-   - **Khipu no responde**: con `last_good` se usa esa lista (un medio nuevo en ella sigue
-     oculto); sin lista no hay medios que ofrecer y no se guarda nada.
-   - El interruptor Embebido (`embeddedAvailable($methods, $reviewed)`) también cuenta solo
-     los medios revisados: un medio de Khipu Web nuevo no lo desbloquea hasta revisarlo.
+   **Tabla de medios (desde 4.5.3).** Una fila por medio, guardada por id: `active`, `title`
+   (el texto completo de la fila del checkout), `description`, `mode` (`embedded` o
+   `redirect`) y `new` (solo cuando es `true`). Lleva el `merchant_id` de la cuenta. La lista
+   de medios sigue viva (consulta a Khipu con caché): la tabla no define qué medios hay ni su
+   orden, solo lo que configuró el comercio. Reglas (`KhipuMethodsTable` y
+   `KhipuPayment::getMethodsTable()`):
+   - **Sin tabla** (tienda que viene de 4.5.2 o antes sin pasar por el upgrade): la primera
+     vez que `getAccountMethods()` devuelve una lista se arma con la configuración vieja
+     (`KhipuMethodsTable::migrate()`, ver §5) y se guarda.
+   - **Tabla de otro `merchant_id`** (cambio de cuenta): primera conexión
+     (`firstConnection()`): todo activo, nombre `Khipu - {Medio}`, descripción
+     `Paga con tu banco`, embebido donde se puede. Se guarda.
+   - **Medio nuevo** (en la cuenta y sin fila): `merge()` le agrega una fila apagada y con
+     `new`, solo en memoria; no se ofrece (ni en el hook ni por la URL directa: la guarda de
+     `KhipuCheckoutController` usa la misma `getVisibleMethodIds()`). Se guarda cuando el
+     comercio guarda el panel con la fila a la vista.
+   - **Guardar el panel** (`applyEdits()`): solo las filas que el formulario mostró
+     (`shownMethods[]`); un medio que llegó después de abrir la página sigue nuevo. `active`
+     solo vale `'1'` (hidden `0` antes de la casilla); guardar quita `new`, se active o no.
+     Nombre: sin HTML, recortado a 120 (lo ya guardado no se recorta), vacío o ausente conserva el guardado. Descripción:
+     sin HTML, recortada a 255; vacía se guarda vacía, ausente se conserva (una fila apagada
+     no manda sus campos). Modo: solo en los medios de Khipu Web; ausente o inválido
+     conserva el guardado.
+   - **Desaparece y vuelve**: la fila se conserva; vuelve como estaba, no como nueva.
+   - **Khipu no responde**: con `last_good` se usa esa lista; sin lista se devuelve la tabla
+     guardada sin tocarla y no hay medios que ofrecer.
 4. Por cada id visible, `getPaymentOptionFor()` arma una fila `PaymentOption`:
 
-   | Medio | Controlador | Clave de la URL | Imagen |
+   | Medio | Controlador | Clave de la URL | Ícono (CL / PE / AR) |
    |---|---|---|---|
-   | `REGULAR_TRANSFER` | `manual` | `transfer_url` | `khipu-transferencia-normal.png` |
-   | `SIMPLIFIED_TRANSFER` | `simplified` | `simplified_transfer_url` | `khipu-transferencia-simplificada.png` |
-   | `LIGOPAY` | `ligopay` | `ligopay_url` | ninguna |
-   | `NAVE` | `nave` | `nave_url` | ninguna |
+   | `REGULAR_TRANSFER` | `manual` | `transfer_url` | `khipu-tef-manual-cl.svg` / `-pe.svg` / `-ar.svg` |
+   | `SIMPLIFIED_TRANSFER` | `simplified` | `simplified_transfer_url` | `khipu-tef-simplificada-cl.svg` / `khipu-transferencia-simplificada-24.svg` / `khipu-transferencia-simplificada-24.svg` |
+   | `LIGOPAY` | `ligopay` | `ligopay_url` | `khipu-qr-pe.svg` (cualquier país) |
+   | `NAVE` | `nave` | `nave_url` | `khipu-qr-ar.svg` (cualquier país) |
 
-   El nombre de la fila es `KhipuMethods::composeTitle()`: `{Título} - {Medio}` (títulos
-   `Transferencia normal`, `Transferencia simplificada`, `LigoPay`, `Pago por QR`); un título vacío cae a
-   `Khipu`. Bajo la fila va `hook/info.tpl` con la descripción.
+   El ícono lo elige `KhipuMethods::icon($methodId, $currencyIso)` con la moneda del carro
+   (`checkoutCurrencyIso()`): CLP → cl, PEN → pe, ARS → ar; otra moneda → cl (supuesto). Un
+   medio o país sin ícono nuevo cae al anterior (`$legacyIcons`): la simplificada en Perú y
+   Argentina usa el anterior. Los
+   SVG (80x24) envuelven un PNG de 320x96 en base64: no son vectoriales, pero se ven nítidos
+   hasta 4x (a 36 px de alto, hasta una pantalla de densidad 2,6). El ícono anterior de la simplificada va como `khipu-transferencia-simplificada-24.svg`: el PNG de 150x50 incrustado en un SVG de 72x24, para que tenga la misma altura (24 px) que los nuevos; el tema muestra el logo a su tamaño natural y el módulo no carga CSS en el checkout. Los PNG anteriores quedan en el repo; `khipu-transferencia-normal.png` ya no se usa.
+
+   El nombre de la fila es el `title` de su fila en la tabla (por defecto
+   `Khipu - {Medio}`, con `Transferencia normal`, `Transferencia simplificada`, `LigoPay`,
+   `Pago por QR`). Bajo la fila va `hook/info.tpl` con su `description`.
 
 **El módulo no decide por moneda ni por país.** No hay ningún `if` por moneda o país: una
-fila existe si la cuenta tiene el medio y está marcado. Sigue valiendo la restricción de
+fila existe si la cuenta tiene el medio y su fila está activa. Sigue valiendo la restricción de
 monedas, países y grupos de *Preferencias de pago*, que es de PrestaShop (y que los
 controladores vuelven a comprobar, ver §2.2). Perú ya no tiene botón único: cada medio de
 la cuenta tiene su fila. Lo mismo en Argentina: una cuenta AR trae `NAVE` (el QR de
@@ -248,7 +260,7 @@ Secuencia:
    | `transaction_id` | **Referencia del pedido** (`$order->reference`) — la clave con la que el webhook lo encuentra |
    | `custom` | `id_order` |
    | `return_url` / `cancel_url` | Front controller `validate` con `return=ok` / `return=cancel` |
-   | `notify_url` | `https://{dominio SSL}{base}/modules/khipupayment/validate.php` |
+   | `notify_url` | `https://{dominio SSL}{base}/modules/khipupayment/validate.php`; en PrestaShop 9, la URL del controlador `notify` (`KhipuCheckoutController::notifyUrl()`) |
    | `body` | Detalle de productos (`cantidad x nombre` por línea) |
    | `payer_email` | Correo del cliente |
    | `notify_api_version` | `3.0` |
@@ -318,7 +330,7 @@ Este controlador **no** marca el pedido como pagado: eso lo hace solo el webhook
    firma_esperada = base64( HMAC-SHA256( "<t>.<cuerpo crudo>", KHIPU_SECRETCODE ) )
    ```
 
-   Se compara con `hash_equals()`. Si no calza: `400 Invalid signature`. Una cabecera
+   Se compara con `hash_equals()`. Si no calza: `401 Invalid signature` (antes de 4.5.3, 400). Una cabecera
    ausente, a medias o sin llave secreta configurada cae en esa misma rama: esta URL es
    pública y un 500 le diría a quien sondea que llegó más lejos que el resto.
 3. Exige que el cuerpo traiga `transaction_id`, `receiver_id`, `amount` y `payment_id`.
@@ -401,10 +413,10 @@ escribe si falta.
 Lo tienen los medios que se abren en Khipu Web: `SIMPLIFIED_TRANSFER`, `LIGOPAY` y `NAVE`
 (`KhipuMethods::opensInKhipuWeb()`). `REGULAR_TRANSFER` no está en Khipu Web embebido
 (confirmado por Khipu) y siempre redirige a `transfer_url`. `KhipuCheckoutController::usesEmbedded()`
-es uno solo para todos los controladores: el comercio lo quiere (`KHIPU_EMBEDDED` = `1`, el
-valor por defecto) **y** el medio de la fila se abre en Khipu Web. El interruptor del panel
-se habilita si la cuenta tiene al menos uno de esos medios
-(`KhipuMethods::embeddedAvailable()`). «Embebido» es el **modal** de kws.js (`modal: true`),
+es uno solo para todos los controladores: el medio se abre en Khipu Web **y** su fila de la
+tabla está en `embedded` (`KhipuPayment::isEmbeddedFor()`, que además exige que la cuenta
+tenga el medio). Desde 4.5.3 el modo es por fila; antes era un interruptor global
+(`KHIPU_EMBEDDED`). La fila de `REGULAR_TRANSFER` no tiene interruptor en el panel. «Embebido» es el **modal** de kws.js (`modal: true`),
 no el embebido en página.
 
 Como el pago se crea con `mandatory_payment_method`, el modal va directo a los bancos
@@ -716,33 +728,34 @@ devuelta y la API de Khipu no permite reconstruirlo.
 | `KHIPU_MINUTES_TIMEOUT` | Minutos antes de cancelar un pedido impago (defecto 360) | Sí |
 | `KHIPU_REFUND_ORDER_STATE` | `'refund'` o `''` | Sí |
 | `KHIPU_WALLET_CACHE` | Caché JSON del estado de billetera (30 s) | Sí |
-| `KHIPU_TITLE` | Título del checkout (defecto `Khipu`; en blanco cae a `Khipu`) | Sí |
-| `KHIPU_DESCRIPTION` | Descripción bajo cada fila (defecto `Paga con tu banco`; vacía a propósito se respeta) | Sí |
-| `KHIPU_EMBEDDED` | `1` = Embebido (defecto), `0` = Redirección | Sí |
-| `KHIPU_ENABLED_METHODS` | JSON con los ids de medios marcados. Ausente = todos los revisados; una lista, aun vacía, es una selección explícita | Sí |
-| `KHIPU_REVIEWED_METHODS` | JSON con los ids de medios que el comercio ya revisó en el panel (nunca se achica). Ausente = se llena con los medios de la cuenta en la primera consulta | Sí |
+| `KHIPU_METHODS_TABLE` | JSON de la tabla de medios: `merchant_id` y una fila por id (`active`, `title`, `description`, `mode`, `new`). Ausente = se arma con la primera lista de la cuenta (ver §2.1) | Sí |
+| `KHIPU_TITLE`, `KHIPU_DESCRIPTION`, `KHIPU_EMBEDDED`, `KHIPU_ENABLED_METHODS`, `KHIPU_REVIEWED_METHODS` | Ajustes del checkout de 4.5.2 y anteriores. Desde 4.5.3 solo se leen para armar la primera tabla; no se borran al actualizar | Sí |
 | `KHIPU_PAYMENT_METHODS_CACHE` | Caché JSON de los medios de pago de la cuenta (5 min; 1 min si falló) más el último resultado bueno | Sí |
 | `KHIPU_UNKNOWN_REF_LOGGED_AT` | Hora (Unix) del último aviso de retorno con referencia desconocida | Sí |
 | `KHIPU_EXPIRY_PAUSED_UNTIL` | Hora (Unix) hasta la que el vencimiento automático está en pausa tras un fallo de Khipu | Sí |
+| `KHIPU_CANCEL_TOKEN_SINCE` | Hora (Unix) desde la que la URL de cancelación de un cobro lleva `cancel_token`. La fijan la instalación y la actualización a 4.5.3 (o el primer cobro, si faltara) | Sí |
 | `KHIPU_REFUND_NONCE_{id_employee}` | Nonce del formulario de reversa | Sí (por `LIKE`) |
+| `KHIPU_API_KEY_REJECTED` | JSON de la marca de API Key rechazada: `fp` (huella `sha256(merchantID\|apiKey)`, 16 caracteres), `ts`, `last_ts`, `code`, `endpoint`, `recheck_at`. Global | Sí |
+| `KHIPU_API_KEY_REJECTED_MAIL` | Huella por la que ya salió el correo (`''` si ninguna). Global | Sí |
+| `KHIPU_SIGNATURE_MISMATCH` | JSON `{count, ts}` de notificaciones seguidas con firma que no calza con la Llave. Global | Sí |
 | `PS_OS_KHIPU_OPEN` | Id del estado *Esperando pago Khipu* | **No** |
 
 `getContent()` guarda solo los campos presentes en el POST: los ajustes están repartidos
-en dos formularios (*Configuración Básica*, que lleva credenciales, título, descripción,
-modo y medios, y *Billetera de reversas*) y `Tools::getValue()` devuelve `false` para un
-campo ausente, así que escribir a ciegas borraría el otro panel. Una casilla desmarcada no
-viaja en el POST, por eso el interruptor y la lista de medios envían un campo marcador
-(`embedded_present`, `enabledMethods_present`) cuando se muestran; con el interruptor
-bloqueado (la cuenta no tiene ningún medio que se abra en Khipu Web) no se envía, y el ajuste guardado no se pisa.
-Sin lista de medios de la cuenta (Khipu no respondió y no hay último bueno) tampoco se
-guarda la selección. **Los ajustes nuevos no se migran** (ver §5). Al guardar se invalida `KHIPU_WALLET_CACHE`;
+en dos formularios (*Configuración Básica*, que lleva credenciales, minutos y la tabla de
+medios, y *Billetera de reversas*) y `Tools::getValue()` devuelve `false` para un campo
+ausente, así que escribir a ciegas borraría el otro panel. La tabla manda un marcador
+(`methods_present`) cuando se muestra; sin él, o sin lista de medios de la cuenta, la tabla
+no se toca. **Guardar** (`khipu_updateSettings`) guarda todo y, si cambiaron las credenciales, llama a
+`verifyCredentials()` (consulta a Khipu sin caché, deja la lista fresca en
+`KHIPU_PAYMENT_METHODS_CACHE` si responde bien y muestra el aviso verde, rojo o
+amarillo). Al guardar se invalida `KHIPU_WALLET_CACHE`;
 `KHIPU_PAYMENT_METHODS_CACHE` no se borra a propósito, porque guarda el último resultado
 bueno (`last_good`) y borrarla lo perdería justo si Khipu está caído. Su huella
 `md5(apiKey|merchantID)` la descarta sola si cambian las credenciales. Además, si en el
-mismo POST cambian `apiKey` o `merchantID`, la selección enviada es de la cuenta anterior:
-se descartan `KHIPU_ENABLED_METHODS` y `KHIPU_REVIEWED_METHODS` y no se guarda la selección
-del formulario: la página que se abre al guardar muestra los medios de la cuenta nueva, que
-pasan a revisados y habilitados.
+mismo POST cambian `apiKey` o `merchantID`, las filas enviadas son de la cuenta anterior:
+no se aplican, y la tabla guardada (de otro `merchant_id`) da paso a una primera conexión.
+También se borran `KHIPU_ENABLED_METHODS` y `KHIPU_REVIEWED_METHODS`, para que no se usen
+para armar la tabla de la cuenta nueva.
 
 **API Key y llave secreta enmascaradas (desde 4.5.2).** `config.tpl` las dibuja como
 `<input type="password" autocomplete="new-password">` con el valor `******` si hay una
@@ -751,9 +764,117 @@ guardada (vacío si no); `getContent()` nunca asigna a Smarty la credencial real
 `KhipuCredentials::resolveSubmitted()` resuelve el valor efectivo de cada campo: solo
 asteriscos (`/^\*+$/`) = el guardado; otro valor = ese valor sin espacios sobrantes;
 vacío = se guarda vacío (borra la credencial). La comparación de `credentialsChanged`
-usa esos valores efectivos, así que un guardado con la máscara no descarta
-`KHIPU_ENABLED_METHODS` ni `KHIPU_REVIEWED_METHODS`. Una llave secreta nueva no cuenta
+usa esos valores efectivos, así que un guardado con la máscara no cuenta como cambio de
+cuenta. Una llave secreta nueva no cuenta
 como cambio de cuenta (como antes).
+
+### Otros comportamientos desde 4.5.3
+
+- **Avisos por credenciales (multitienda).** `KHIPU_API_KEY_REJECTED` es un mapa JSON
+  huella → marca, `KHIPU_API_KEY_REJECTED_MAIL` una lista de huellas (`,huella,huella`) y
+  `KHIPU_SIGNATURE_MISMATCH` un mapa huella del cobrador y la Llave → `{count, ts}`. Las tres
+  son filas globales; cada tienda lee y escribe solo la entrada de sus credenciales, y dos
+  tiendas con las mismas credenciales la comparten. Se guardan hasta 20 entradas y se
+  sueltan las que llevan 30 días sin renovarse (`KhipuAlertRules::MAX_ENTRIES`, `ENTRY_TTL`).
+- **Tabla de medios por tienda.** En el contexto de una tienda, si `KHIPU_METHODS_TABLE` no
+  tiene fila propia de esa tienda y la heredada es de otro cobrador, la tabla se arma con
+  los ajustes anteriores de la tienda (`KhipuMethodsTable::ownTable()` + `migrate()`) y se
+  guarda en su fila. En tienda única no cambia nada.
+- **URL de cancelación.** `cancel_url` lleva `cancel_token`, un HMAC-SHA256 de la
+  referencia del pedido con `_COOKIE_KEY_` (`KhipuEmbeddedRules::cancelToken()`).
+  `validate` con `return=cancel` lo exige para los pedidos creados desde
+  `KHIPU_CANCEL_TOKEN_SINCE`. Sin `return` reconocido, `validate` redirige al inicio.
+- **Un pedido por carro.** `KhipuCheckoutController` toma `GET_LOCK` con
+  `KhipuEmbeddedRules::cartLockName()` (15 s) alrededor de `validateOrder()`; el segundo
+  envío, al ver que el carro ya tiene pedido, vuelve al checkout. Tampoco crea el pedido
+  con la API Key marcada como rechazada.
+- **Cupones al cancelar.** `cancelOpenOrderOutcome()` (el único lugar donde el módulo
+  cancela un pedido en espera) llama a `releaseCartRulesOf()`: suma una unidad a
+  `cart_rule.quantity` por cupón, marca `order_cart_rule.deleted = 1` (la columna existe
+  desde PrestaShop 1.7.7; sin ella solo vuelve la cantidad) y deja una nota privada.
+  `restoreCartOf()` vuelve a agregar al carro los cupones del pedido que pasan
+  `CartRule::checkValidity()`. Un cupón con `partial_use = 1` y `reduction_amount > 0` no
+  se devuelve (`KhipuEmbeddedRules::couponCanBeReleased()`). No hay hook de cambio de
+  estado: las cancelaciones hechas desde el administrador no pasan por acá.
+- **Monto y moneda del pago.** En la notificación, con el pago confirmado como `done`,
+  `KhipuEmbeddedRules::paymentMatchesOrder()` compara `amount` y `currency` de
+  `GET /payments/{id}` con el total y la moneda del pedido. Si no coinciden, responde 400,
+  no cambia el estado y deja una nota privada y una línea en el log (una sola vez).
+- **Errores al registrar el pago.** Cualquier `Throwable` al procesar la notificación
+  responde 500 (`processingFailed()`), para que Khipu la reintente.
+- **Vencimiento.** `cancelExpiredOrders($limit)`: el checkout pasa
+  `EXPIRED_CHECKOUT_BATCH` (3) y `hookActionCronJob()` corre el lote completo
+  (`EXPIRED_BATCH`, 25). Un pedido que lanza una excepción al cancelarse se salta, queda
+  en el log y la próxima pasada espera.
+- **Reversas.** El controlador solo acepta pedidos con `module = khipupayment`, usa la API
+  Key de la tienda del pedido y envía el monto ya normalizado. El aviso de resultado va
+  atado al pedido que lo originó.
+- **Correos.** `mails/` tiene carpeta para `es`, `ag`, `cb`, `mx`, `pe`, `ve` (iguales a
+  `es`) y `en`; `KhipuAlertRules::isSpanishIso()` decide el idioma del asunto.
+- **Asunto y detalle.** `KhipuApi::limitText()` recorta `subject` a 255 y `body` a 5.120
+  caracteres, los máximos del OpenAPI de la API v3.
+
+### Avisos al comercio (desde 4.5.3)
+
+**API Key rechazada.** `KhipuApi::request()` pasa cada respuesta a un observador estático
+(`KhipuApi::setObserver()`); el módulo registra `KhipuAlerts::onApiResponse()` en su
+constructor y `KhipuPostBack` en su `init()` (el webhook no carga el módulo). Solo cuentan
+las llamadas hechas con la API Key configurada ahora (una respuesta tardía de credenciales
+viejas no marca ni limpia).
+
+- **Qué es un rechazo:** `KhipuAlertRules::isRejection()`: `403` con cuerpo vacío o
+  exactamente `Forbidden` (trim, sin distinguir mayúsculas: es lo que responde Cloudflare a
+  una key mal formada, como `zzz`), o `401` vacío o con JSON. Es lo que responde el gateway de Khipu a una key falsa, revocada o
+  vencida (verificado en vivo el 2026-12-18 con una key inventada: `GET
+  /merchants/{id}/paymentMethods` → 403 vacío). Otro 403 con cuerpo, un 5xx o un timeout no
+  marcan nada.
+- **La marca:** se guarda en `KHIPU_API_KEY_REJECTED` con la huella de las credenciales.
+  Mientras dure:
+  - `hookPaymentOptions()` devuelve `[]` (antes incluso de `cancelExpiredOrders()`);
+  - `getAccountMethods()` devuelve el último bueno sin llamar a la API;
+  - «Habilitado» no se toca.
+- **Avisos:**
+  - `hookDisplayAdminAfterHeader()` muestra el aviso rojo, con enlace a la configuración, en
+    todas las páginas del admin, a quien puede ver `AdminModulesSf` (o `AdminModules`);
+  - `PrestaShopLogger` registra el rechazo la primera vez;
+  - va un correo (`mails/{es,en}/khipu_api_key_rejected`) al `PS_SHOP_EMAIL`, una sola vez
+    por huella: el turno se toma con un `UPDATE … WHERE value <> fp` sobre
+    `KHIPU_API_KEY_REJECTED_MAIL`, que es atómico.
+- **Confirmación antes de marcar:** en `KhipuAlerts::onApiResponse()`, un rechazo de unas
+  credenciales que no están marcadas (`KhipuAlertRules::needsConfirmation()`) se confirma en
+  el momento con una consulta de medios de pago (`confirmRejection()`). Solo si esa también
+  es un rechazo se marca; si no, queda una línea en el log y Khipu se sigue ofreciendo. Con
+  la marca ya puesta, otro rechazo no vuelve a confirmar.
+- **Reprueba:** `KhipuAlerts::recheckApiKey()` hace una sola consulta de medios, la primera
+  a los 5 min y después cada hora (`recheck_at`; un rechazo repetido no la posterga). Si la
+  consulta no trae un rechazo ni un 2xx (sin respuesta, 5xx, 429), la siguiente es a los
+  5 min (`KhipuAlertRules::retrySoon()`). La disparan:
+  - `hookActionCronJob()`, del módulo «Tareas cron» (`cronjobs`), con `getCronFrequency()`
+    cada hora;
+  - `hookDisplayBackOfficeHeader()`, cuando ya toca, como respaldo sin ese módulo;
+  - guardar el panel (`recheckApiKey(true)`);
+  - nunca el checkout.
+- **Se limpia** (marca y registro del correo):
+  - con cualquier 2xx de la API con las credenciales de ahora;
+  - cuando cambian las credenciales (la huella ya no calza y la marca se borra al leerla);
+  - cuando el guardado de credenciales recibe la lista.
+
+**Firmas que no calzan con la Llave.** En `KhipuPostBack::handlePOST()`, una firma inválida
+cuenta solo si hay Llave configurada y tiene forma de Khipu
+(`KhipuAlertRules::isWellFormedSignature()`: `t` de 13 dígitos entre −7 días y +5 min, `s` en
+base64 de 44 caracteres) y la notificación es de un pago real de la tienda
+(`isNotificationOfPaidPayment()`): el cuerpo nombra un pedido del módulo, trae el
+`payment_id` guardado en ese pedido (comparado con `hash_equals()`) y Khipu, consultado con
+la API Key de la tienda, dice que ese pago está pagado. Cuenta como mucho una por minuto, y
+ese límite se revisa antes de consultar a Khipu. Con 3 seguidas,
+`hookDisplayAdminAfterHeader()` muestra el aviso amarillo. Lo borran una firma válida o
+guardar el panel; caduca a los 7 días. La respuesta es 401.
+
+**Código HTTP de la notificación.** `KhipuPostBack` y `controllers/front/embedded.php` fijan el
+código con `KhipuHttp::sendStatus()`, que manda `header('HTTP/1.1 503 Service Unavailable',
+true, 503)`, no `http_response_code()`. Con PHP-FPM o CGI, `http_response_code()` no
+reemplaza una línea de estado ya enviada (a Khipu le llegaría 200), y desde
+PHP 8.5 además avisa. Si la salida ya empezó, queda en el log.
 
 ---
 
@@ -761,16 +882,18 @@ como cambio de cuenta (como antes).
 
 `install()`:
 
-1. Registra `paymentOptions`, `paymentReturn`, `displayAdminOrder`, `displayAdminOrderMainBottom`.
+1. Registra `paymentOptions`, `paymentReturn`, `displayAdminOrder`, `displayAdminOrderMainBottom`
+   y los hooks de los avisos (`KhipuPayment::alertHooks()`: `displayAdminAfterHeader`,
+   `displayBackOfficeHeader`, `actionCronJob`). `upgrade-4.5.3.php` registra los de los avisos
+   en las tiendas que actualizan.
 2. Crea la tabla `khipu_refund`.
 3. Crea el tab oculto `AdminKhipuRefund` (`id_parent = -1`): sin tab, PrestaShop no genera
    token ni resuelve permisos para el controlador de admin.
 4. `KHIPU_REFUND_ORDER_STATE = 'refund'`.
 5. Crea el estado de pedido **Esperando pago Khipu** (`PS_OS_KHIPU_OPEN`), color `#4169e1`,
    no `logable`, sin correo.
-6. Fija `KHIPU_TITLE` = `Khipu`, `KHIPU_DESCRIPTION` = `Paga con tu banco` y
-   `KHIPU_EMBEDDED` = `1`. `KHIPU_ENABLED_METHODS` no se fija (ausente = todos los
-   revisados), ni `KHIPU_REVIEWED_METHODS` (se llena con la primera lista de la cuenta).
+6. No fija ajustes del checkout: `KHIPU_METHODS_TABLE` se arma con la primera lista de la
+   cuenta (primera conexión, todo activo).
 
 `upgrade/upgrade-4.4.0.php` entrega lo mismo a las tiendas ya instaladas (tabla, hooks,
 tab, ajuste por defecto), todo idempotente. `upgrade-4.4.1.php`, `upgrade-4.5.0.php` y
@@ -779,6 +902,20 @@ migran los ajustes nuevos: mientras no existan, el módulo usa sus valores por d
 (título `Khipu`, descripción `Paga con tu banco`, Embebido y todos los medios de la cuenta).
 Una tienda que actualiza conserva credenciales, pero debe volver a ingresar título y
 descripción si quiere otros, y revisar los medios marcados.
+
+**4.5.3 migra los ajustes del checkout a la tabla de medios.** `upgrade-4.5.3.php`
+(`khipu_methods_table_from_legacy()`) arma la tabla sin llamar a Khipu, con los medios de
+`KHIPU_REVIEWED_METHODS` en el orden del panel, y solo si no hay ya una tabla legible (correrlo
+dos veces no cambia nada). Sin revisados no escribe: la arma `getMethodsTable()` con la misma
+regla la primera vez que hay lista de la cuenta. La regla (`KhipuMethodsTable::migrate()`)
+deja el checkout igual: activo = `KhipuMethods::isSelected()` con `KHIPU_ENABLED_METHODS`; un
+medio fuera de los revisados entra con `new` y apagado; nombre =
+`KhipuMethods::composeTitle(KHIPU_TITLE, id)` **sin recortar**; descripción =
+`KHIPU_DESCRIPTION` (ausente = `Paga con tu banco`, vacía se respeta, sin recortar); modo =
+`KHIPU_EMBEDDED` (ausente o distinto de `0` = Embebido) para los medios de Khipu Web.
+`KhipuMethodsMigrationTest` compara, para varias configuraciones viejas, lo que ofrece la
+tabla con lo que ofrecía `KhipuMethods::visibleMethodIds()`. Las claves viejas no se borran
+(se puede volver a 4.5.x); se borran al desinstalar.
 
 **4.5.2 no migra el modo de pago, por decisión.** `KHIPU_EMBEDDED` se lee tal como está
 (ausente o distinto de `0` = Embebido), y lo que cambió es qué medios se abren en Khipu Web:
@@ -793,7 +930,7 @@ actualizar su QR pasa al modal. Una tienda con `KHIPU_EMBEDDED = 0` no cambia.
 > `classes/KhipuVersion.php::PLUGIN`, `config.xml`, `config_es.xml` y el nombre del archivo
 > en `upgrade/`.
 
-`uninstall()` borra las claves de `Configuration` (incluidas las de título, descripción, modo y medios), desregistra los hooks y elimina el tab.
+`uninstall()` borra las claves de `Configuration` (incluidas `KHIPU_METHODS_TABLE` y las de título, descripción, modo y medios de 4.5.2), desregistra los hooks y elimina el tab.
 Conserva la tabla `khipu_refund` y el estado de pedido.
 
 ---
@@ -869,7 +1006,11 @@ instale ahí corre también en PHP 8.
 - `KhipuRefundServiceTest` — interpretación de respuestas con transporte inyectado
 - `KhipuApiTest` — medios de pago y creación del pago, también con transporte inyectado
 - `KhipuMethodsTest` — etiquetas, título compuesto, selección, disponibilidad, medios que se abren en Khipu Web, medio obligatorio y rangos por monto en soles (LigoPay y transferencia normal)
-- `KhipuReviewedMethodsTest` — medios revisados: llenado inicial al actualizar, medio nuevo oculto y marcado en el panel, guardar, desaparece y vuelve, Khipu sin responder, interruptor Embebido
+- `KhipuAlertsTest` — API Key rechazada (qué es rechazo, huella, marca, confirmación antes de marcar, reprueba a los 5 min y cada hora), firmas que no calzan (forma, pago real de la tienda, una por minuto, umbral 3, caducidad), correo, línea de estado HTTP, observador de `KhipuApi` y cableado en el módulo y la notificación
+- `KhipuIconsTest` — ícono por medio y país según la moneda (CLP, PEN, ARS, otra → Chile), ícono anterior de la simplificada en PE/AR, que cada archivo exista y que los SVG no tengan scripts ni referencias externas
+- `KhipuMethodsTableTest` — tabla de medios: leer y guardar, primera conexión, medio nuevo, desaparece y vuelve, ediciones del panel (activo, nombre, descripción, modo), lo que ve el checkout
+- `KhipuMethodsMigrationTest` — migración a la tabla: mismo texto, descripción y modo que la 4.5.2, mismos medios ofrecidos y el script `upgrade-4.5.3.php`
+- `KhipuReviewedMethodsTest` — (reglas de 4.5.2, que la migración reutiliza) medios revisados: llenado inicial al actualizar, medio nuevo oculto y marcado en el panel, guardar, desaparece y vuelve, Khipu sin responder, interruptor Embebido
 - `KhipuCheckoutWiringTest` — lee el código: que el checkout, el JS y el panel usen esas reglas
 - `KhipuEmbeddedRulesTest` — `payment_id`, URL https, cuándo se puede cancelar el embebido y qué hacer con un pago guardado según el código HTTP
 - `KhipuExpiredAndOtherPaymentTest` — retomar con el cobro vencido (`expires_date` con la hora del servidor, fechas ilegibles) y notificación de un cobro distinto del guardado (y borrado del último guardado), pedido cancelado que recibe un pago, más su cableado

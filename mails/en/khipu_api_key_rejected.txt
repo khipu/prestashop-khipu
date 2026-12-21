@@ -1,0 +1,9 @@
+[{shop_name}] Khipu is disabled in your checkout
+
+The Khipu API rejected the API Key configured in your store (HTTP {http_code}), so Khipu no longer appears in the checkout. The module is still enabled.
+
+To accept Khipu payments again: check that the API Key is a valid one from your Khipu account (if you don't have one, create a new one), paste it in the Khipu module configuration in your store's back office and save.
+
+Khipu appears again as soon as the API accepts the API Key. The module checks it again by itself every hour.
+
+This email is sent by your store's Khipu module, once per API Key.

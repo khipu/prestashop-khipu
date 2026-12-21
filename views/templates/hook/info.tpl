@@ -23,6 +23,41 @@
 *  International Registered Trademark & Property of PrestaShop SA
 *}
 
+{* Ícono del medio de pago: más grande, y siempre en la misma línea del título (si no cabe, se parte el título). *}
+{literal}
+<style>
+label:has(> img[src*="/khipupayment/views/img/"]) {
+    display: flex !important;
+    align-items: center;
+    text-align: left;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.payment-option:has(> .custom-radio):has(> label > img[src*="/khipupayment/views/img/"]) {
+    display: flex;
+    align-items: center;
+}
+.payment-option:has(> label > img[src*="/khipupayment/views/img/"]) > .custom-radio {
+    flex: 0 0 auto;
+}
+label:has(> img[src*="/khipupayment/views/img/"]) > span {
+    min-width: 0;
+}
+label > img[src*="/khipupayment/views/img/"] {
+    order: 2;
+    flex: 0 0 auto;
+    height: 36px !important;
+    width: auto !important;
+    max-width: none !important;
+    margin: 0 0 0 8px;
+}
+@media (max-width: 575px) {
+    label > img[src*="/khipupayment/views/img/"] {
+        height: 28px !important;
+    }
+}
+</style>
+{/literal}
 <div class="alert">
     <p>{$khipu_description|escape:'html':'UTF-8'}</p>
 </div>

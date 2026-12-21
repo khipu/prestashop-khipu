@@ -1,0 +1,9 @@
+[{shop_name}] Khipu está deshabilitado en tu checkout
+
+La API de Khipu rechazó la API Key configurada en tu tienda (HTTP {http_code}), así que Khipu dejó de aparecer en el checkout. El módulo sigue habilitado.
+
+Para volver a recibir pagos con Khipu: revisa que la API Key sea una vigente de tu cuenta Khipu (si no la tienes, crea una nueva), pégala en la configuración del módulo Khipu en el administrador de tu tienda y guarda los cambios.
+
+Khipu vuelve a aparecer en cuanto la API acepte la API Key. El módulo la vuelve a probar solo, cada hora.
+
+Este correo lo envía el módulo de Khipu de tu tienda, una sola vez por API Key.

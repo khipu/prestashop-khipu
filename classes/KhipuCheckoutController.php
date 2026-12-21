@@ -11,8 +11,10 @@
  * @license   http://opensource.org/licenses/osl-3.0.php  Open Software License (OSL 3.0)
  */
 
+require_once dirname(__FILE__) . '/KhipuCompat.php';
 require_once dirname(__FILE__) . '/KhipuApi.php';
 require_once dirname(__FILE__) . '/KhipuEmbeddedRules.php';
+require_once dirname(__FILE__) . '/KhipuAlerts.php';
 
 /**
  * Tronco común del checkout de Khipu.
@@ -28,6 +30,12 @@ require_once dirname(__FILE__) . '/KhipuEmbeddedRules.php';
  */
 abstract class KhipuCheckoutController extends ModuleFrontController
 {
+    /** Hora (epoch) desde la que la URL de cancelación de cada cobro lleva token. */
+    const CANCEL_TOKEN_SINCE = 'KHIPU_CANCEL_TOKEN_SINCE';
+
+    /** Segundos que un envío espera a que termine otro del mismo carro. */
+    const CART_LOCK_TIMEOUT = 15;
+
     /**
      * Clave de la respuesta de Khipu con la URL del medio en el sitio de
      * Khipu: a ella se redirige, y en el embebido es el respaldo si Khipu Web
@@ -62,7 +70,7 @@ abstract class KhipuCheckoutController extends ModuleFrontController
      */
     protected function usesEmbedded(): bool
     {
-        return KhipuMethods::opensInKhipuWeb($this->getMethodId()) && $this->module->isEmbeddedEnabled();
+        return KhipuMethods::opensInKhipuWeb($this->getMethodId()) && $this->module->isEmbeddedFor($this->getMethodId());
     }
 
     /**
@@ -132,7 +140,7 @@ abstract class KhipuCheckoutController extends ModuleFrontController
         $paymentId = $this->module->rememberedPaymentId($order);
         $api = new KhipuApi(Configuration::get('KHIPU_API_KEY'));
         // Primero el código HTTP: el cuerpo de un error no es un pago.
-        $found = (null !== $paymentId && $this->module->isEmbeddedActive())
+        $found = (null !== $paymentId && $this->usesEmbedded())
             ? $api->lookupPayment($paymentId)
             : array('status' => 0, 'data' => array());
         $lookup = KhipuEmbeddedRules::paymentLookup($found['status'], $found['data']);
@@ -277,8 +285,7 @@ abstract class KhipuCheckoutController extends ModuleFrontController
 
     public function initContent()
     {
-        $this->display_column_left = false;
-        $this->display_column_right = false;
+        KhipuCompat::hideColumns($this);
 
         parent::initContent();
 
@@ -293,7 +300,10 @@ abstract class KhipuCheckoutController extends ModuleFrontController
         // Un medio que la cuenta no tiene o el comercio desmarcó no se paga por
         // la URL directa: se corta antes de crear el pedido, igual que si el
         // carro no se pudiera pagar.
+        // Tampoco con la API key rechazada: el checkout ya no ofrece Khipu, y
+        // crear el pedido solo para cancelarlo le mandaría correos al comprador.
         if (!Validate::isLoadedObject($cart)
+            || KhipuAlerts::isApiKeyRejected()
             || !in_array($this->getMethodId(), $this->module->getVisibleMethodIds(), true)
             || !$this->canPayCart($cart)) {
             Tools::redirect($this->context->link->getPageLink('order', true, null, 'step=1'));
@@ -331,17 +341,37 @@ abstract class KhipuCheckoutController extends ModuleFrontController
             return;
         }
 
-        $this->module->validateOrder(
-            (int)$cart->id,
-            (int)Configuration::get('PS_OS_KHIPU_OPEN'),
-            (float)$cart->getOrderTotal(),
-            $this->module->displayName,
-            null,
-            array(),
-            null,
-            false,
-            $cart->secure_key
-        );
+        // Dos envíos simultáneos del mismo carro (doble clic mientras Khipu
+        // responde) no crean dos pedidos: el segundo espera al primero y, al
+        // ver que el carro ya tiene pedido, vuelve al checkout.
+        $db = Db::getInstance();
+        $cartLock = KhipuEmbeddedRules::cartLockName(_DB_NAME_, _DB_PREFIX_, (int)$cart->id);
+        $locked = 1 === (int)$db->getValue('SELECT GET_LOCK(\'' . pSQL($cartLock) . '\', ' . self::CART_LOCK_TIMEOUT . ')', false);
+
+        if (!$locked || $cart->orderExists()) {
+            if ($locked) {
+                $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($cartLock) . '\')', false);
+            }
+            Tools::redirect($this->context->link->getPageLink('order', true, null, 'step=1'));
+
+            return;
+        }
+
+        try {
+            $this->module->validateOrder(
+                (int)$cart->id,
+                (int)Configuration::get('PS_OS_KHIPU_OPEN'),
+                (float)$cart->getOrderTotal(),
+                $this->module->displayName,
+                null,
+                array(),
+                null,
+                false,
+                $cart->secure_key
+            );
+        } finally {
+            $db->getValue('SELECT RELEASE_LOCK(\'' . pSQL($cartLock) . '\')', false);
+        }
 
         $order = new Order((int)$this->module->currentOrder);
 
@@ -370,10 +400,10 @@ abstract class KhipuCheckoutController extends ModuleFrontController
             )
             : null;
 
-        // En el embebido la URL del medio va a un href y a window.location
-        // desde el navegador: si no es https no se usa, y se sigue el camino
-        // de error de siempre.
-        if ($redirectUrl && $this->usesEmbedded() && !KhipuEmbeddedRules::isHttpsUrl($redirectUrl)) {
+        // La URL del medio va a un href y a window.location en el embebido, y
+        // a una redirección en el otro modo: si no es https no se usa, y se
+        // sigue el camino de error de siempre.
+        if ($redirectUrl && !KhipuEmbeddedRules::isHttpsUrl($redirectUrl)) {
             $redirectUrl = null;
         }
 
@@ -611,10 +641,21 @@ abstract class KhipuCheckoutController extends ModuleFrontController
     private function buildPayload(Cart $cart, Order $order)
     {
         $link = $this->context->link;
+        // Desde cuándo los cobros llevan el token de cancelación. Lo fija la
+        // instalación o la actualización; si faltara, se fija con el primer
+        // cobro, a la hora de su pedido: ese pedido ya lleva token.
+        if ((int)Configuration::getGlobalValue(self::CANCEL_TOKEN_SINCE) <= 0) {
+            Configuration::updateGlobalValue(
+                self::CANCEL_TOKEN_SINCE,
+                KhipuEmbeddedRules::cancelTokenSince(time(), $order->date_add)
+            );
+        }
         $isoCode = Currency::getCurrencyInstance((int)$order->id_currency)->iso_code;
 
         $payload = array(
-            'subject' => Configuration::get('PS_SHOP_NAME') . ' Carro #' . $cart->id,
+            // `subject` y `body` van recortados al máximo de la API: un carro
+            // con muchas líneas no puede dejar el pago sin crear.
+            'subject' => KhipuApi::limitText(Configuration::get('PS_SHOP_NAME') . ' Carro #' . $cart->id, KhipuApi::SUBJECT_MAX),
             'currency' => $isoCode,
             // Exactamente el número con que KhipuPostBack compara al recibir la
             // notificación: el total del pedido, con la misma precisión. Es el
@@ -633,10 +674,10 @@ abstract class KhipuCheckoutController extends ModuleFrontController
             'cancel_url' => $link->getModuleLink($this->module->name, 'validate', array(
                 'return' => 'cancel',
                 'reference' => $order->reference,
+                'cancel_token' => KhipuEmbeddedRules::cancelToken(_COOKIE_KEY_, (string)$order->reference),
             )),
-            'notify_url' => Tools::getShopDomainSsl(true, true) . __PS_BASE_URI__
-                . 'modules/' . $this->module->name . '/validate.php',
-            'body' => $this->getCartProductDetails($cart),
+            'notify_url' => $this->notifyUrl(),
+            'body' => KhipuApi::limitText($this->getCartProductDetails($cart), KhipuApi::BODY_MAX),
             'payer_email' => $this->context->customer->email,
             'notify_api_version' => '3.0',
         );
@@ -692,5 +733,24 @@ abstract class KhipuCheckoutController extends ModuleFrontController
 
         $this->context->smarty->assign('error', $error);
         $this->setTemplate('module:khipupayment/views/templates/front/khipu_error.tpl');
+    }
+
+    /**
+     * URL a la que Khipu notifica el pago.
+     *
+     * Hasta PrestaShop 8 es el validate.php del módulo. PrestaShop 9 no sirve
+     * los .php sueltos de la carpeta de módulos, así que ahí la notificación
+     * entra por el controlador `notify`.
+     *
+     * @return string
+     */
+    protected function notifyUrl()
+    {
+        if (KhipuCompat::notifiesThroughController(_PS_VERSION_)) {
+            return $this->context->link->getModuleLink($this->module->name, 'notify', array(), true);
+        }
+
+        return Tools::getShopDomainSsl(true, true) . __PS_BASE_URI__
+            . 'modules/' . $this->module->name . '/validate.php';
     }
 }

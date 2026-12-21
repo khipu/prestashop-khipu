@@ -41,11 +41,14 @@ class KhipuCredentials
         if (!is_string($posted)) {
             return null;
         }
-        if (self::isMasked(trim($posted))) {
+        $posted = trim($posted);
+        if (self::isMasked($posted)) {
             return trim((string) $saved);
         }
 
-        return trim($posted);
+        // Credencial pegada sin borrar la máscara del campo ("******abc"): la
+        // máscara no es parte de la credencial.
+        return ltrim($posted, '*');
     }
 
     /**
@@ -59,6 +62,35 @@ class KhipuCredentials
     public static function display($saved)
     {
         return '' === trim((string) $saved) ? '' : self::MASK;
+    }
+
+    /**
+     * Qué dijo Khipu de las credenciales recién guardadas, según la
+     * consulta de los medios de pago de la cuenta (KhipuApi::lookupPaymentMethods()).
+     * - ok: respondió la lista.
+     * - rejected: rechazó la API Key o el ID de cobrador. Con una key
+     *   inventada Khipu responde 403 (comprobado el 2026-12-18); 400, 401 y
+     *   404 se tratan igual porque también son un «esto no corresponde».
+     * - unreachable: no se pudo saber (sin respuesta, 429, 5xx o una
+     *   respuesta sin lista). Las credenciales pueden estar bien.
+     * La llave secreta no entra: no se puede validar contra la API.
+     *
+     * @param int        $status  código HTTP; 0 sin respuesta
+     * @param array|null $methods la lista, o null si no vino
+     *
+     * @return string 'ok' | 'rejected' | 'unreachable'
+     */
+    public static function verificationResult($status, $methods)
+    {
+        $status = (int) $status;
+        if (200 === $status && is_array($methods)) {
+            return 'ok';
+        }
+        if (in_array($status, array(400, 401, 403, 404), true)) {
+            return 'rejected';
+        }
+
+        return 'unreachable';
     }
 
     /**

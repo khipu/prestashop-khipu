@@ -11,6 +11,8 @@
  * @license   http://opensource.org/licenses/osl-3.0.php  Open Software License (OSL 3.0)
  */
 
+require_once dirname(__FILE__) . '/KhipuAlertRules.php';
+
 /**
  * Lógica pura del pago embebido (Khipu Web): qué id se le pasa a KWS y cuándo
  * se puede borrar el pago y cancelar el pedido si el comprador lo abandona.
@@ -146,6 +148,111 @@ class KhipuEmbeddedRules
         }
 
         return self::DELETE_UNKNOWN;
+    }
+
+    /**
+     * Qué dice la página de confirmación del pedido.
+     *
+     * @param bool $paid    el pedido está pagado, o lo estuvo (enviado, entregado)
+     * @param bool $waiting el pedido sigue en «Esperando pago Khipu»
+     *
+     * @return string 'ok' pago recibido | 'waiting' falta la confirmación de
+     *                Khipu | 'failed' ni lo uno ni lo otro (cancelado, error)
+     */
+    public static function confirmationStatus($paid, $waiting)
+    {
+        if ($paid) {
+            return 'ok';
+        }
+
+        return $waiting ? 'waiting' : 'failed';
+    }
+
+    /**
+     * Token de la URL de cancelación de un pedido: solo quien recibió esa URL
+     * (el comprador, desde Khipu) lo conoce.
+     *
+     * @param string $key       clave privada de la tienda
+     * @param string $reference referencia del pedido
+     *
+     * @return string 32 caracteres hexadecimales
+     */
+    public static function cancelToken($key, $reference)
+    {
+        return substr(hash_hmac('sha256', 'khipu-cancel|' . (string) $reference, (string) $key), 0, 32);
+    }
+
+    /**
+     * ¿Se acepta la vuelta con return=cancel para este pedido? Un pedido
+     * creado desde que el módulo pone el token en la URL lo exige. Uno
+     * anterior (su cobro se creó sin token) se acepta sin él, para que se
+     * pueda cancelar igual.
+     *
+     * @param mixed  $since        hora (epoch) desde la que los cobros llevan token; 0 o vacío = ninguno todavía
+     * @param string $orderDateAdd fecha de creación del pedido ("Y-m-d H:i:s")
+     * @param string $expected     cancelToken() del pedido
+     * @param mixed  $given        el token que vino en la URL
+     *
+     * @return bool
+     */
+    public static function cancelReturnAllowed($since, $orderDateAdd, $expected, $given)
+    {
+        if (is_string($given) && '' !== $given && hash_equals((string) $expected, $given)) {
+            return true;
+        }
+        $since = (int) $since;
+        $created = strtotime((string) $orderDateAdd);
+
+        return $since <= 0 || (false !== $created && $created < $since);
+    }
+
+    /**
+     * ¿Se devuelve el cupón al cancelar el pedido sin pago? Uno de uso parcial
+     * por monto no: al crear el pedido pudo generar otro cupón por el saldo,
+     * y devolver el original duplicaría el descuento.
+     *
+     * @param mixed $partialUse      cart_rule.partial_use
+     * @param mixed $reductionAmount cart_rule.reduction_amount
+     *
+     * @return bool
+     */
+    public static function couponCanBeReleased($partialUse, $reductionAmount)
+    {
+        return !((int) $partialUse === 1 && (float) $reductionAmount > 0);
+    }
+
+    /**
+     * Nota privada del pedido con los cupones devueltos.
+     *
+     * @param array $names nombres de los cupones
+     *
+     * @return string
+     */
+    public static function couponsReleasedNote(array $names)
+    {
+        $clean = array();
+        foreach ($names as $name) {
+            $name = trim(preg_replace('/\s+/', ' ', strip_tags((string) $name)));
+            $clean[] = '' === $name ? '(sin nombre)' : substr($name, 0, 80);
+        }
+
+        return 'Khipu: el pedido se canceló sin pago y sus cupones volvieron a quedar disponibles: ' . implode(', ', $clean) . '.';
+    }
+
+    /**
+     * Desde cuándo se exige el token cuando lo fija el primer cobro: la hora
+     * de su pedido, para que ese pedido (que ya lleva token) también lo exija.
+     *
+     * @param int    $now
+     * @param string $orderDateAdd fecha de creación del pedido del cobro
+     *
+     * @return int
+     */
+    public static function cancelTokenSince($now, $orderDateAdd)
+    {
+        $created = strtotime((string) $orderDateAdd);
+
+        return (false !== $created && $created > 0) ? min((int) $now, $created) : (int) $now;
     }
 
     /**
@@ -442,6 +549,20 @@ class KhipuEmbeddedRules
     }
 
     /**
+     * Nombre del candado que serializa la creación del pedido de un carro.
+     *
+     * @param string $dbName
+     * @param string $dbPrefix
+     * @param int    $idCart
+     *
+     * @return string a lo más 64 caracteres (límite de GET_LOCK)
+     */
+    public static function cartLockName($dbName, $dbPrefix, $idCart)
+    {
+        return 'khipu_cart_' . substr(md5((string) $dbName . '|' . (string) $dbPrefix), 0, 12) . '_' . (int) $idCart;
+    }
+
+    /**
      * Nombre del candado que serializa lo que cambia el estado de un pedido
      * (la notificación y las cancelaciones). Es uno solo para que se esperen.
      *
@@ -569,17 +690,54 @@ class KhipuEmbeddedRules
             return 'reject';
         }
 
+        return self::paymentMatchesOrder($payment, $orderTotal, $orderCurrency, $precision) ? 'paid' : 'reject';
+    }
+
+    /**
+     * Si el pago que informa Khipu (GET /payments/{id}) trae la moneda y el
+     * monto del pedido. Se pide antes de marcar cualquier pedido como pagado.
+     *
+     * @param mixed  $payment       cuerpo de la respuesta
+     * @param float  $orderTotal
+     * @param string $orderCurrency código ISO de la moneda del pedido
+     * @param int    $precision     decimales, ver KhipuApi::amountPrecision()
+     *
+     * @return bool
+     */
+    public static function paymentMatchesOrder($payment, $orderTotal, $orderCurrency, $precision)
+    {
+        if (!is_array($payment)) {
+            return false;
+        }
+
         if (!isset($payment['currency']) || !is_string($payment['currency'])
-            || strtoupper($payment['currency']) !== strtoupper((string) $orderCurrency)) {
-            return 'reject';
+            || '' === trim((string) $orderCurrency)
+            || strtoupper(trim($payment['currency'])) !== strtoupper(trim((string) $orderCurrency))) {
+            return false;
         }
 
-        if (!isset($payment['amount']) || !is_numeric($payment['amount'])
-            || round((float) $payment['amount'], (int) $precision) != round((float) $orderTotal, (int) $precision)) {
-            return 'reject';
-        }
+        return isset($payment['amount']) && is_numeric($payment['amount'])
+            && round((float) $payment['amount'], (int) $precision) == round((float) $orderTotal, (int) $precision);
+    }
 
-        return 'paid';
+    /**
+     * Nota privada del pedido cuando el pago confirmado no trae su monto o su
+     * moneda. Solo datos del pago y del pedido.
+     *
+     * @return string
+     */
+    public static function paymentMismatchNote($paymentId, $payment, $orderTotal, $orderCurrency, $precision)
+    {
+        $amount = (is_array($payment) && isset($payment['amount']) && is_numeric($payment['amount']))
+            ? number_format((float) $payment['amount'], (int) $precision, '.', '') : '(sin monto)';
+        $currency = (is_array($payment) && isset($payment['currency']) && is_string($payment['currency'])
+            && preg_match('/^[A-Za-z]{3}$/', trim($payment['currency'])))
+            ? strtoupper(trim($payment['currency'])) : '(sin moneda)';
+        $id = preg_match('/^[A-Za-z0-9_-]{1,64}$/', (string) $paymentId) ? (string) $paymentId : '(id no válido)';
+
+        return 'Khipu: el pago ' . $id . ' figura pagado en Khipu por ' . $amount . ' ' . $currency
+            . ', y el pedido es por ' . number_format((float) $orderTotal, (int) $precision, '.', '') . ' '
+            . strtoupper(trim((string) $orderCurrency)) . '. El pedido no se marcó como pagado; hay que revisarlo a mano.';
     }
 
     /**
@@ -625,6 +783,51 @@ class KhipuEmbeddedRules
             . number_format((float) $amount, (int) $precision, '.', '') . ' ' . $currency
             . '), pero este pedido ya estaba cancelado. No se facturó, no cambió de estado y el stock no se tocó.'
             . ' Revisa el caso: entrega lo pagado con un pedido nuevo o devuelve el dinero al comprador.';
+    }
+
+    /** Plantilla del correo del pago a un pedido cancelado, en mails/<iso>/ del módulo. */
+    const CANCELED_ORDER_PAID_MAIL = 'khipu_paid_canceled';
+
+    /**
+     * Correo al comercio cuando llega un pago confirmado a un pedido ya
+     * cancelado (lo manda la notificación una sola vez, con la nota). Va al
+     * email de la tienda: sin datos del comprador.
+     *
+     * Las variables van escapadas para HTML: Mail::Send las pega tal cual en
+     * la .html y en la .txt (PrestaShop 8, Swift DecoratorPlugin). En la .txt
+     * un carácter especial se vería escapado, pero la referencia, el id del
+     * cobro y el monto no los traen.
+     *
+     * @param string $orderReference
+     * @param string $paymentId
+     * @param mixed  $amount
+     * @param string $currency
+     * @param int    $precision
+     * @param string $langIso  idioma del correo (el de la tienda): 'es…' en español, otro en inglés
+     *
+     * @return array array('template' => string, 'subject' => string, 'vars' => array)
+     */
+    public static function canceledOrderPaidMail($orderReference, $paymentId, $amount, $currency, $precision, $langIso)
+    {
+        $reference = (string) $orderReference;
+        $spanish = KhipuAlertRules::isSpanishIso($langIso);
+        $subject = $spanish
+            ? 'Khipu: el pedido ' . $reference . ' estaba cancelado y recibió un pago'
+            : 'Khipu: order ' . $reference . ' was canceled and received a payment';
+
+        $escape = function ($value) {
+            return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+        };
+
+        return array(
+            'template' => self::CANCELED_ORDER_PAID_MAIL,
+            'subject' => $subject,
+            'vars' => array(
+                '{order_reference}' => $escape($reference),
+                '{payment_id}' => $escape($paymentId),
+                '{amount}' => $escape(number_format((float) $amount, (int) $precision, '.', '') . ' ' . $currency),
+            ),
+        );
     }
 
     /**

@@ -3,8 +3,8 @@
 Módulo oficial de [Khipu](https://khipu.com) para recibir pagos por transferencia en
 PrestaShop, con soporte de reversas (devolución de dinero) desde la ficha del pedido.
 
-- **Módulo:** `khipupayment` · **Versión:** 4.5.2 · **API de Khipu:** v3
-- **Compatibilidad:** PrestaShop 1.7 – 8.x, PHP con extensión cURL habilitada
+- **Módulo:** `khipupayment` · **Versión:** 4.5.3 · **API de Khipu:** v3
+- **Compatibilidad:** PrestaShop 1.7 – 9.x, PHP 7.1 o superior con la extensión cURL habilitada
 
 ## Documentación
 
@@ -22,27 +22,40 @@ PrestaShop, con soporte de reversas (devolución de dinero) desde la ficha del p
 3. **Configurar** el módulo y completar **API Key**, **ID Cobrador** y **Llave secreta**
    (los tres están en tu cuenta Khipu, en *Opciones de la cuenta → Para integrar Khipu a
    tu sitio web*).
-4. Ajustar el **título** (defecto: `Khipu`), la **descripción** (defecto: `Paga con tu
-   banco`), el **modo de pago**, los **medios** que quieres ofrecer y los **minutos** de
-   espera antes de cancelar un pedido impago (defecto: 360), y guardar.
+4. Apretar **Guardar**: el módulo guarda las credenciales, le pregunta a Khipu si las
+   acepta y trae los medios de pago de tu cuenta.
+5. En la tabla **Medios de pago**, dejar activos los que quieres ofrecer y, si quieres,
+   cambiar su **nombre**, su **descripción** y su **modo** (Embebido o Redirección).
+   Ajustar los **minutos** de espera antes de cancelar un pedido impago (defecto: 360) y
+   guardar.
 
 Requiere que la tienda sea alcanzable por HTTPS desde Internet: Khipu confirma cada pago
-mediante una notificación a `https://<tu-tienda>/modules/khipupayment/validate.php`.
+mediante una notificación a `https://<tu-tienda>/modules/khipupayment/validate.php`
+(en PrestaShop 9, a `https://<tu-tienda>/module/khipupayment/notify`).
 
 ## Medios de pago
 
-El checkout muestra **una fila por medio de pago**, con el nombre `{Título} - {Medio}`
-(por defecto, `Khipu - Transferencia normal`):
+El checkout muestra **una fila por medio de pago**, con el nombre y la descripción de su
+fila en la tabla del panel (por defecto, `Khipu - Transferencia normal` y `Paga con tu
+banco`). El nombre admite hasta 120 caracteres y la descripción hasta 255, sin HTML (un
+texto más largo que venga de una versión anterior se conserva completo):
 
-| Medio | Imagen |
+| Medio | Ícono |
 |---|---|
-| **Transferencia normal** | Sí |
-| **Transferencia simplificada** | Sí |
-| **LigoPay** | No |
-| **Pago por QR** (Argentina) | No |
+| **Transferencia normal** | El del país: Chile, Perú o Argentina |
+| **Transferencia simplificada** | El de Chile; en Perú y Argentina, el anterior |
+| **LigoPay** | QR de Perú |
+| **Pago por QR** (Argentina) | QR de Argentina |
+
+El país del ícono sale de la moneda del carro: CLP → Chile, PEN → Perú, ARS → Argentina.
+Con otra moneda se usan los de Chile.
 
 Una fila aparece cuando **tu cuenta Khipu tiene ese medio habilitado** (el módulo lo
-consulta en `paymentMethods`) **y** lo dejaste marcado en el panel de configuración. El
+consulta en `paymentMethods`) **y** su fila está **activa** en la tabla del panel. La
+primera vez que conectas una cuenta, todos sus medios quedan activos. Un medio que Khipu
+habilite después aparece en la tabla como **«Nuevo, sin habilitar»** y no se ofrece hasta
+que lo actives y guardes. Si un medio desaparece de tu cuenta, deja de ofrecerse, pero su
+fila se guarda: si vuelve, vuelve como estaba. El
 módulo no aplica reglas por moneda ni por país: lo que decide es tu cuenta. La restricción
 de monedas y países de **Preferencias de pago** de PrestaShop sigue valiendo, porque es de
 la plataforma. En Perú no hay botón único: cada medio que tenga tu cuenta (por ejemplo,
@@ -54,15 +67,15 @@ resultado bueno.
 
 ## Modo de pago: Embebido o Redirección
 
-Un interruptor en el panel (Embebido a la izquierda, por defecto; Redirección a la derecha):
+Cada fila de la tabla tiene su interruptor (Embebido a la izquierda, por defecto;
+Redirección a la derecha):
 
 - **Embebido** abre Khipu Web dentro de la tienda. Aplica a la **transferencia
   simplificada** y al **pago por QR** (LigoPay o NAVE); la transferencia normal siempre
   redirige al sitio de Khipu.
 - **Redirección** lleva al comprador al sitio de Khipu.
 
-El interruptor se puede mover si tu cuenta tiene al menos uno de esos medios (transferencia
-simplificada, LigoPay o NAVE); con solo transferencia normal queda fijo en Redirección. En
+La fila de la transferencia normal no tiene interruptor: dice «Siempre redirige». En
 los dos modos el pago se crea limitado al medio que eligió el comprador: Khipu le muestra
 directo los bancos o el QR, sin ofrecerle otro medio. La excepción es la transferencia
 normal: su pago se crea sin limitar el medio y el comprador va a la página de transferencia
@@ -74,6 +87,77 @@ Khipu. Si el pago embebido termina en error (incluido el abandono, cuando Khipu 
 > **Seguridad y servicios externos:** el módulo llama a la API de Khipu
 > (`https://payment-api.khipu.com`). En modo embebido, además, el navegador del comprador
 > carga `https://js.khipu.com/v1/kws.js`.
+
+## Cambios en 4.5.3
+
+- **Compatible con PrestaShop 9.** El módulo funciona de PrestaShop 1.7.0 a 9.x y de
+  PHP 7.1 a 8.4. En PrestaShop 9 la notificación de pago entra por
+  `https://<tu-tienda>/module/khipupayment/notify`. También se corrigió la creación del
+  pedido en PrestaShop 1.7.0 y 1.7.1.
+  Si vas a actualizar tu tienda de PrestaShop 8 o anterior a PrestaShop 9, hazlo cuando
+  no queden pedidos de Khipu en espera de pago: un cobro creado antes de la actualización
+  notifica a la URL anterior, y el pedido habría que confirmarlo a mano.
+- **Tabla de medios de pago.** Cada medio de tu cuenta tiene su fila en el panel, con
+  activo, nombre, descripción y modo propios. Reemplaza al título, la descripción y el
+  interruptor de modo globales y a las casillas de «Medios de pago a mostrar».
+- **Íconos nuevos por medio y país.** Cada fila del checkout lleva el ícono de su medio
+  para el país de la moneda del carro (CLP, PEN o ARS). LigoPay y el pago por QR ahora
+  también tienen ícono. En el checkout el ícono mide 36 px de alto (28 px en
+  pantallas angostas) y queda a la derecha del título, en la misma línea.
+- **Aviso al cambiar las credenciales.** Al guardar una API Key o un ID de cobrador
+  nuevos, el módulo le pregunta a Khipu en el momento, trae los medios de la cuenta y el
+  panel dice si Khipu los aceptó, los rechazó o no respondió. Las credenciales
+  se guardan igual.
+- **API Key rechazada: Khipu sale del checkout y te avisa.** Si la API de Khipu rechaza
+  la API Key (por ejemplo, porque venció o se revocó) y una segunda consulta inmediata lo
+  confirma, Khipu deja de aparecer en el checkout, el administrador muestra un aviso rojo
+  en todas sus páginas y la tienda recibe un correo, una sola vez. Un rechazo aislado no
+  cambia nada. El módulo vuelve a probar la API Key a los 5 minutos y después cada hora
+  (con el módulo «Tareas cron» de PrestaShop o al abrir el administrador), y también al
+  guardar el panel; si Khipu no responde a la prueba, la repite a los 5 minutos. Khipu
+  vuelve en cuanto la API la acepte o cambies las credenciales. El ajuste «Habilitado» no
+  se toca.
+- **Aviso cuando las notificaciones no calzan con la Llave secreta.** Si 3 notificaciones
+  seguidas de pagos de la tienda (pagos que Khipu confirma como pagados) llegan con una
+  firma que no coincide con la Llave secreta, el administrador muestra un aviso amarillo. Se borra con la siguiente notificación válida o
+  al guardar el panel, y caduca a los 7 días.
+- **Respuestas de la notificación con su código HTTP.** Cada notificación rechazada
+  responde con su código fijado con la línea de estado (401 si la firma no calza con la Llave secreta; 400 o 500 en los demás casos), en cualquier
+  servidor (mod_php, PHP-FPM o CGI), para que Khipu la reintente cuando corresponde.
+- **Correo por un pago de un pedido cancelado.** Además de la nota privada, la tienda
+  recibe un correo en su dirección de contacto (`PS_SHOP_EMAIL`) con el pedido, el cobro y
+  el monto.
+- **Multitienda.** Cada tienda con credenciales propias lleva por separado sus avisos
+  (API Key rechazada, correo y aviso de Llave secreta) y su tabla de medios, que se arma
+  con los ajustes de esa tienda. Las reversas usan la API Key de la tienda del pedido.
+- **Cupones de un pedido cancelado sin pago.** Cuando el módulo cancela un pedido que
+  quedó en espera y no se pagó (el comprador volvió sin pagar, venció el plazo o no se
+  pudo crear el cobro), sus cupones vuelven a quedar disponibles y el carro recuperado
+  los trae de nuevo. Queda una nota privada en el pedido. No cambia los pedidos que
+  cancelas tú desde el administrador. Un cupón de uso parcial por monto no se devuelve.
+- **El pago se compara con el pedido.** Antes de marcar un pedido como pagado, el módulo
+  comprueba con Khipu que el pago sea por el monto y la moneda del pedido. Si no
+  coinciden, el pedido no cambia de estado y queda una nota privada para revisarlo.
+- **Página de confirmación.** Si el pedido todavía espera la confirmación de Khipu, la
+  página lo dice, en vez de dar el pago por procesado.
+- **Vencimiento de pedidos en espera.** Cada visita al checkout revisa hasta 3 pedidos
+  vencidos; el lote completo (25) corre cada hora con el módulo «Tareas cron» de
+  PrestaShop. Un pedido que no se pueda cancelar se salta y no detiene al resto.
+- **Un pedido por carro.** Dos envíos simultáneos del mismo carro crean un solo pedido.
+- **Correos en español regional.** Los correos del módulo salen en español también cuando
+  el idioma de la tienda es español de Argentina, Colombia, México, Perú o Venezuela.
+- **Credenciales en el panel.** Si pegas una credencial sin borrar los asteriscos del
+  campo, se guarda sin ellos. Al guardar, los medios de la cuenta se conservan si Khipu
+  no responde.
+- **Asunto y detalle del cobro.** Se recortan al largo que acepta la API (255 y 5.120
+  caracteres), para que un carro con muchos productos se pueda pagar.
+- **Empaquetado.** `package.sh` no arma el zip si hay archivos sin versionar.
+
+**Al actualizar desde 4.5.2:** la tabla se arma con tu configuración, así que el checkout
+no cambia: cada fila queda con el texto `{Título} - {Medio}` que se veía, tu descripción,
+tu modo de pago y los mismos medios activos. Un medio que no habías revisado sigue como
+nuevo y apagado. Los ajustes viejos no se borran (se dejan de usar); se borran al
+desinstalar.
 
 ## Cambios en 4.5.2
 
